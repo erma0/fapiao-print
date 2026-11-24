@@ -539,6 +539,53 @@ async function run() {
   equal(reorderState.swapList, { sel: 2, name: 'o0.png', order: 'o2.png,o1.png,o0.png' }, '列表对调后选中跟随原票');
   equal(reorderState.moveList, { sel: 2, name: 'o0.png', order: 'o1.png,o2.png,o0.png' }, '列表插入后选中跟随原票');
 
+  // issue #70：相邻槽位的顺位插入与对调等价（近侧还是空操作），落点统一按对调提示；
+  // 非相邻槽位才给「松开即插入」，避免用户看到「＋ 插入」去点按钮
+  const slotDrag = await evaluate(() => {
+    var svg = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="250" height="350"><rect width="250" height="350" fill="red"/></svg>');
+    function setup(rows) {
+      S.feat.reimburse = false; S.feat.pasteMode = false; S.feat.photoMode = false;
+      S.files = ['A', 'B', 'C'].slice(0, rows).map(function(n) {
+        return createFileObj({ name: n + '.png', type: 'image', previewUrl: svg, ow: 250, oh: 350 });
+      });
+      S.layout = { cols: 1, rows: rows };
+      S.currentPage = 0;
+      document.getElementById('pageOrder').value = 'forward';
+      selectSlot(-1);
+      updatePreview();
+    }
+    function fire(el, type, x, y) {
+      el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, buttons: type === 'mouseup' ? 0 : 1 }));
+    }
+    function drag(fromIdx, toIdx, ratio) {
+      var slots = document.querySelectorAll('.invoice-slot');
+      var rf = slots[fromIdx].getBoundingClientRect(), rt = slots[toIdx].getBoundingClientRect();
+      var tx = rt.left + rt.width / 2, ty = rt.top + rt.height * ratio;
+      fire(slots[fromIdx], 'mousedown', rf.left + rf.width / 2, rf.top + rf.height / 2);
+      fire(document, 'mousemove', tx, rt.top + rt.height / 2);
+      fire(document, 'mousemove', tx, ty);
+      var state = {
+        zone: _slotDrag && _slotDrag.dropZone,
+        insertCls: slots[toIdx].classList.contains('drop-insert'),
+        hint: getComputedStyle(slots[toIdx], '::after').content.replace(/"/g, '')
+      };
+      fire(document, 'mouseup', tx, ty);
+      return { state: state, order: S.files.map(function(f) { return f.name; }).join(','), toast: document.getElementById('toast').textContent };
+    }
+    var out = {};
+    setup(2);
+    out.adjacentEdge = drag(1, 0, 0.1);
+    setup(3);
+    out.farInsert = drag(2, 0, 0.85);
+    return out;
+  });
+  equal([slotDrag.adjacentEdge.state.zone, slotDrag.adjacentEdge.state.insertCls, slotDrag.adjacentEdge.state.hint],
+    ['swap', false, '⇅ 松开即对调'], '相邻槽位边缘不显示插入，提示松开即对调');
+  equal([slotDrag.adjacentEdge.order, slotDrag.adjacentEdge.toast], ['B.png,A.png', '已互换位置'], '相邻槽位边缘松手按对调执行');
+  equal([slotDrag.farInsert.state.zone, slotDrag.farInsert.state.insertCls, slotDrag.farInsert.state.hint],
+    ['after', true, '松开即插入'], '非相邻槽位边缘提示松开即插入');
+  equal([slotDrag.farInsert.order, slotDrag.farInsert.toast], ['A.png,C.png,B.png', '已调整顺序'], '非相邻槽位边缘松手顺位插入');
+
   // 勾选变化同样改变排版成员：取消勾选的票移出排版，选中要么跟随、要么清空
   const checkState = await evaluate(() => {
     var svg = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="250" height="350"><rect width="250" height="350" fill="red"/></svg>');

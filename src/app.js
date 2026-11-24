@@ -3252,7 +3252,9 @@ function updateListDropTarget(e) {
   if (el) {
     var r = el.getBoundingClientRect();
     var ratio = (e.clientY - r.top) / (r.height || 1);
-    zone = ratio < 0.25 ? 'before' : ratio > 0.75 ? 'after' : 'swap';
+    // 相邻项不区分边缘/中间：顺位插入的结果和对调完全一样，近侧插入还是空操作（issue #70）
+    zone = Math.abs(idx - _listDrag.idx) === 1 ? 'swap'
+      : ratio < 0.25 ? 'before' : ratio > 0.75 ? 'after' : 'swap';
   }
   if (el === _listDrag.dropEl && zone === _listDrag.dropZone) return;
   clearListDropTarget(_listDrag.dropEl);
@@ -3281,7 +3283,7 @@ function showListDragHint() {
     if (localStorage.getItem('ticketchan-list-drag-hint')) return;
     localStorage.setItem('ticketchan-list-drag-hint', '1');
   } catch (err) { return; }
-  toast('拖到列表项边缘 = 顺位插入，拖到中间 = 两张对调', 4000);
+  toast('拖到边缘松开 = 顺位插入，拖到中间松开 = 两张对调', 4000);
 }
 
 // Amount statistics

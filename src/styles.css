@@ -201,7 +201,7 @@ input, textarea, select, [contenteditable="true"], .modal-body, .modal-body *, p
 .file-item.dragging { opacity: 0.45; cursor: grabbing; pointer-events: none; }
 .file-item.drop-target { position: relative; outline: 2px dashed var(--accent); z-index: 6; }
 .file-item.drop-target::after {
-  content: '⇅ 对调';
+  content: '⇅ 松开即对调';
   position: absolute; inset: 0; z-index: 11; border-radius: inherit;
   display: flex; align-items: center; justify-content: center;
   background: rgba(15, 23, 42, 0.65);
@@ -218,7 +218,7 @@ input, textarea, select, [contenteditable="true"], .modal-body, .modal-body *, p
 .file-item.drop-at-start::before { top: 0; }
 .file-item.drop-at-end::before { bottom: 0; }
 .file-item.drop-insert::after {
-  content: '＋ 插入';
+  content: '松开即插入';
   position: absolute; left: 50%; transform: translateX(-50%); z-index: 13;
   background: var(--accent); color: #fff;
   font-size: 10px; font-weight: 700; line-height: 1;
@@ -549,7 +549,7 @@ input[type="range"] { flex: 1; height: 5px; accent-color: var(--accent); cursor:
 .invoice-slot.drop-axis-v.drop-at-start::before { top: 0; }
 .invoice-slot.drop-axis-v.drop-at-end::before { bottom: 0; }
 .invoice-slot.drop-insert::after {
-  content: '＋ 插入';
+  content: '松开即插入';
   position: absolute; z-index: 13;
   background: var(--accent); color: #fff;
   font-size: 10px; font-weight: 700; line-height: 1;
@@ -570,7 +570,7 @@ input[type="range"] { flex: 1; height: 5px; accent-color: var(--accent); cursor:
 }
 /* 对调落点：整槽遮罩 + 文字提示（声明在 selected/dragging::after 之后以覆盖其虚线框） */
 .invoice-slot.drop-target::after {
-  content: '⇅ 对调';
+  content: '⇅ 松开即对调';
   position: absolute; inset: 0; z-index: 11;
   display: flex; align-items: center; justify-content: center;
   background: rgba(15, 23, 42, 0.65);
