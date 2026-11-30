@@ -732,14 +732,16 @@ function updateDropTarget(e) {
   if (idx < 0 || idx === _slotDrag.idx) { el = null; idx = -1; }
   // 只有装着发票的槽位才是有效落点，尾部空槽不接收
   if (el && S.currentPage * _slotDrag.perPage + idx >= _slotDrag.activeLen) { el = null; idx = -1; }
-  // 落点分区：主轴两端各 25% 为顺位插入，中间 50% 为对调
+  // 落点分区：主轴两端各 25% 为顺位插入，中间 50% 为对调；
+  // 与源票相邻的目标不区分边缘/中间——顺位插入的结果和对调完全一样（issue #70）
   var zone = '';
   if (el) {
     var r = el.getBoundingClientRect();
     var ratio = _slotDrag.vertical
       ? (e.clientY - r.top) / (r.height || 1)
       : (e.clientX - r.left) / (r.width || 1);
-    zone = ratio < 0.25 ? 'before' : ratio > 0.75 ? 'after' : 'swap';
+    zone = Math.abs(idx - _slotDrag.idx) === 1 ? 'swap'
+      : ratio < 0.25 ? 'before' : ratio > 0.75 ? 'after' : 'swap';
     showDragHint();
   }
   if (el === _slotDrag.dropEl && zone === _slotDrag.dropZone) return;
@@ -770,7 +772,7 @@ function showDragHint() {
     if (localStorage.getItem('ticketchan-drag-hint')) return;
     localStorage.setItem('ticketchan-drag-hint', '1');
   } catch (err) { return; }
-  toast('拖到发票边缘 = 顺位插入，拖到中间 = 两张对调', 4000);
+  toast('拖到边缘松开 = 顺位插入，拖到中间松开 = 两张对调', 4000);
 }
 
 // Swap invoice positions between two slots (slot idx → active array index)

@@ -300,7 +300,7 @@ input, textarea, select, [contenteditable="true"], .modal-body, .modal-body *, p
 .file-item.dragging { opacity: 0.45; cursor: grabbing; pointer-events: none; }
 .file-item.drop-target { position: relative; outline: 2px dashed var(--accent); z-index: 6; }
 .file-item.drop-target::after {
-  content: '⇅ 对调'; position: absolute; inset: 0; z-index: 11; border-radius: inherit;
+  content: '⇅ 松开即对调'; position: absolute; inset: 0; z-index: 11; border-radius: inherit;
   display: flex; align-items: center; justify-content: center;
   background: rgba(15, 23, 42, 0.65);
   font-size: 12px; font-weight: 700; color: #fff;
@@ -314,7 +314,7 @@ input, textarea, select, [contenteditable="true"], .modal-body, .modal-body *, p
 .file-item.drop-at-start::before { top: 0; }
 .file-item.drop-at-end::before { bottom: 0; }
 .file-item.drop-insert::after {
-  content: '＋ 插入'; position: absolute; left: 50%; transform: translateX(-50%); z-index: 13;
+  content: '松开即插入'; position: absolute; left: 50%; transform: translateX(-50%); z-index: 13;
   background: var(--accent); color: #fff;
   font-size: 10px; font-weight: 700; line-height: 1;
   padding: 3px 8px; border-radius: 999px; white-space: nowrap;
