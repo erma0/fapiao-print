@@ -5317,6 +5317,54 @@ fn trim_box_to_crop_pt(
     Some((cx, cy, cw, ch))
 }
 
+/// 解析注标的正常外观流（/AP /N）。
+/// /N 有两种形态：外观流本身（直接或引用），或「外观状态字典」（签章/印章系统
+/// 常见，键是状态名、值是流）。后者若直接跳过，注标会被整条丢弃——表现为印章
+/// 在导出/打印的 PDF 中消失。状态字典按 /AS 当前状态取，缺省取第一个有效外观流。
+fn resolve_annot_normal_appearance(
+    source: &lopdf::Document,
+    annot: &lopdf::Dictionary,
+) -> Option<lopdf::Object> {
+    let ap_dict = match annot.get(b"AP") {
+        Ok(lopdf::Object::Dictionary(d)) => d.clone(),
+        Ok(lopdf::Object::Reference(id)) => source.get_dictionary(*id).ok()?.clone(),
+        _ => return None,
+    };
+    let n_obj = ap_dict.get(b"N").ok()?.clone();
+    // 保留原始形态（引用不展开），交给后续深拷贝按 id_map 去重
+    let n_view = match &n_obj {
+        lopdf::Object::Reference(id) => source.get_object(*id).ok(),
+        other => Some(other),
+    };
+    match n_view {
+        Some(lopdf::Object::Stream(_)) => Some(n_obj),
+        Some(lopdf::Object::Dictionary(states)) => {
+            // 取一个有效外观流，返回其原始形态（引用或直接流）
+            let pick = |obj: &lopdf::Object| -> Option<lopdf::Object> {
+                let resolved = match obj {
+                    lopdf::Object::Reference(id) => source.get_object(*id).ok()?,
+                    other => other,
+                };
+                if matches!(resolved, lopdf::Object::Stream(_)) { Some(obj.clone()) } else { None }
+            };
+            if let Ok(lopdf::Object::Name(state)) = annot.get(b"AS") {
+                if let Ok(obj) = states.get(state.as_slice()) {
+                    if let Some(found) = pick(obj) {
+                        return Some(found);
+                    }
+                }
+            }
+            for (_key, value) in states.iter() {
+                if let Some(found) = pick(value) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Extract a source PDF page as a Form XObject and register it in the output document.
 /// Returns (form_xobj_id, width_pt, height_pt) — 开启白边裁剪时返回裁剪后的尺寸。
 fn extract_page_as_form_xobject(
@@ -5479,26 +5527,10 @@ fn extract_page_as_form_xobject(
                     if *f & 2 != 0 { continue; }
                 }
 
-                // Get /AP → /N (normal appearance)
-                let normal_ap_obj = match annot_dict.get(b"AP") {
-                    Ok(lopdf::Object::Dictionary(ap_dict)) => {
-                        match ap_dict.get(b"N") {
-                            Ok(obj) => obj.clone(),
-                            Err(_) => continue,
-                        }
-                    }
-                    Ok(lopdf::Object::Reference(id)) => {
-                        match source.get_dictionary(*id) {
-                            Ok(ap_dict) => {
-                                match ap_dict.get(b"N") {
-                                    Ok(obj) => obj.clone(),
-                                    Err(_) => continue,
-                                }
-                            }
-                            Err(_) => continue,
-                        }
-                    }
-                    _ => continue,
+                // Get /AP → /N (normal appearance)；兼容「外观状态字典」形态
+                let normal_ap_obj = match resolve_annot_normal_appearance(source, annot_dict) {
+                    Some(obj) => obj,
+                    None => continue,
                 };
 
                 // Get annotation Rect [x1 y1 x2 y2]
@@ -5580,8 +5612,15 @@ fn extract_page_as_form_xobject(
                     vec![0.0, 0.0, rect[2] - rect[0], rect[3] - rect[1]]
                 };
 
-                let (rx1, ry1, rx2, ry2) = (rect[0], rect[1], rect[2], rect[3]);
-                let (bx1, by1, bx2, by2) = (bbox[0], bbox[1], bbox[2], bbox[3]);
+                let (rx1, ry1, rx2, ry2) = (
+                    rect[0].min(rect[2]), rect[1].min(rect[3]),
+                    rect[0].max(rect[2]), rect[1].max(rect[3])
+                );
+                // BBox 反序会让 sx/sy 变成负数，印章被水平/垂直翻转并落到别处
+                let (bx1, by1, bx2, by2) = (
+                    bbox[0].min(bbox[2]), bbox[1].min(bbox[3]),
+                    bbox[0].max(bbox[2]), bbox[1].max(bbox[3])
+                );
                 let bw = bx2 - bx1;
                 let bh = by2 - by1;
                 if bw.abs() < 0.01 || bh.abs() < 0.01 { continue; }
@@ -5601,11 +5640,13 @@ fn extract_page_as_form_xobject(
                     (1.0, 0.0, 0.0, 1.0, 0.0, 0.0) // identity
                 };
 
-                // Compose: [sx 0 0 sy tx ty] × [ma mb mc md me mf]
-                // = [sx*ma  sx*mb  sy*mc  sy*md  sx*me+tx  sy*mf+ty]
+                // 最终 CTM = A × M（先应用外观 /Matrix，再把 BBox 映射到 Rect）：
+                // [x y 1] × M × A，展开后 b、c 分量交叉使用 sy、sx 缩放。
+                // 注意 b 用 sy、c 用 sx（等同 sy*mb / sx*mc）——写成 sx*mb / sy*mc
+                // 会在 /Matrix 含旋转且 Rect 非等比缩放时把印章翻转/错位。
                 let cm_a = sx * ma;
-                let cm_b = sx * mb;
-                let cm_c = sy * mc;
+                let cm_b = sy * mb;
+                let cm_c = sx * mc;
                 let cm_d = sy * md;
                 let cm_e = sx * me + tx;
                 let cm_f = sy * mf + ty;
