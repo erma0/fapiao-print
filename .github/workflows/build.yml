@@ -58,6 +58,32 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Fix Windows PowerShell 5.1 module path
+        shell: pwsh
+        run: |
+          # runner 的 PSModulePath 混入了 PowerShell 7 的模块目录，ocr-rs 的 build.rs
+          # 用 `powershell`（5.1）解压 MNN 预编译包时会优先加载 7 的 Archive 模块，
+          # 5.1 下报 "Cannot find an overload for ExtractToDirectory ... count 3"。
+          # 这里把 5.1 的模块路径还原为系统自带目录，保证 Expand-Archive 正常。
+          $sys = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'
+          $user = Join-Path $env:USERPROFILE 'Documents\WindowsPowerShell\Modules'
+          $mods = @($user, $sys) -join ';'
+          "PSModulePath=$mods" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "PSModulePath=$mods"
+
+      - name: Verify PowerShell 5.1 Expand-Archive
+        shell: pwsh
+        run: |
+          # 与 ocr-rs build.rs 的解压方式保持一致，提前暴露模块加载问题
+          $t = Join-Path $env:RUNNER_TEMP 'ps51-check'
+          New-Item -ItemType Directory -Path "$t\src" -Force | Out-Null
+          Set-Content -Path "$t\src\a.txt" -Value 'ok'
+          Compress-Archive -Path "$t\src\*" -DestinationPath "$t\a.zip" -Force
+          powershell -NoProfile -Command "Expand-Archive -Force -Path '$t\a.zip' -DestinationPath '$t\out'"
+          if (-not (Test-Path "$t\out\a.txt")) { Write-Host '❌ PowerShell 5.1 Expand-Archive 不可用'; exit 1 }
+          Write-Host '✅ PowerShell 5.1 Expand-Archive 正常'
+          Remove-Item $t -Recurse -Force
+
       - name: Build all (4 products)
         shell: pwsh
         run: |
