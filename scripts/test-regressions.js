@@ -154,6 +154,54 @@ async function run() {
     sellerCc: '91310115MA1K4AB123',
   }, 'issue #56 拆字模板的日期与购销方');
 
+  // issue #68：航空运输电子客票行程单。文字层把发票号码拆到不同文本块，
+  // 宽松兜底会取到页面中部的电子客票号码；日期用「填开日期」；
+  // 税额/不含税要按「合计 / 增值税税额」拆开，不能套用车票的 0 税额。
+  const airItinerary = await evaluate(() => {
+    var rows = [
+      [['电子发票（航空运输电子客票行程单）', 260, 20, 480, 18]],
+      [['发票号码:', 800, 70, 70, 14], ['263187811107378310', 875, 70, 120, 14]],
+      [['票价', 520, 270, 36, 14], ['燃油附加费', 575, 270, 70, 14], ['增值税税额', 680, 270, 80, 14],
+        ['民航发展基金', 785, 270, 80, 14], ['其他税费', 875, 270, 65, 14], ['合计', 945, 270, 36, 14]],
+      [['CNY', 505, 300, 32, 14], ['504.59', 540, 300, 48, 14],
+        ['CNY', 565, 300, 32, 14], ['64.22', 600, 300, 48, 14],
+        ['CNY', 650, 300, 32, 14], ['51.19', 685, 300, 48, 14],
+        ['CNY', 735, 300, 32, 14], ['50.00', 770, 300, 48, 14],
+        ['CNY', 820, 300, 32, 14], ['0.00', 855, 300, 48, 14],
+        ['CNY', 900, 300, 32, 14], ['670.00', 935, 300, 50, 14]],
+      [['电子客票号码:', 100, 360, 100, 14], ['7812173657234', 205, 360, 110, 14],
+        ['验证码:', 330, 360, 50, 14], ['8310', 385, 360, 35, 14]],
+      [['填开日期:', 700, 640, 70, 14], ['2026年09月22日', 775, 640, 100, 14]],
+      [['购买方名称:', 80, 660, 75, 14], ['测试航空服务有限公司', 160, 660, 150, 14],
+        ['统一社会信用代码/纳税人识别号:', 320, 660, 190, 14], ['91310000123456789A', 515, 660, 145, 14]],
+    ];
+    var input = {
+      imgW: 1000, imgH: 700,
+      // 内容流顺序：发票号码值不在标签之后，逼坐标法取值
+      text: '电子发票（航空运输电子客票行程单）\n发票号码:\n电子客票号码:7812173657234\n验证码:8310\n' +
+        '填开日期:\n购买方名称:测试航空服务有限公司 统一社会信用代码/纳税人识别号:91310000123456789A',
+      lines: rows.map(function(line) {
+        return { confidence: 1, words: line.map(function(r) {
+          return { text: r[0], x: r[1], y: r[2], w: r[3], h: r[4] };
+        }) };
+      }),
+    };
+    var info = extractByCoordinates(input);
+    return { invoiceNo: info.invoiceNo, date: info.invoiceDate, type: info.sellerName,
+      amountTax: info.amountTax, amountNoTax: info.amountNoTax, taxAmount: info.taxAmount,
+      buyer: info.buyerName, buyerCc: info.buyerCreditCode };
+  });
+  equal(airItinerary, {
+    invoiceNo: '263187811107378310',
+    date: '2026-09-22',
+    type: '机票行程单',
+    amountTax: 670,
+    amountNoTax: 618.81,
+    taxAmount: 51.19,
+    buyer: '测试航空服务有限公司',
+    buyerCc: '91310000123456789A',
+  }, 'issue #68 航空行程单的号码/日期/税额/购方');
+
   const remarks = await evaluate(() => {
     function extract(withRemark) {
       var rows = [['价税合计（大写）', 40, 400, 120], ['（小写）', 650, 400, 60],
@@ -490,6 +538,53 @@ async function run() {
   equal(reorderState.sortDate, { sel: 0, name: 'o1.png', order: 'o1.png,o2.png,o0.png' }, '日期排序后选中跟随原票');
   equal(reorderState.swapList, { sel: 2, name: 'o0.png', order: 'o2.png,o1.png,o0.png' }, '列表对调后选中跟随原票');
   equal(reorderState.moveList, { sel: 2, name: 'o0.png', order: 'o1.png,o2.png,o0.png' }, '列表插入后选中跟随原票');
+
+  // issue #70：相邻槽位的顺位插入与对调等价（近侧还是空操作），落点统一按对调提示；
+  // 非相邻槽位才给「松开即插入」，避免用户看到「＋ 插入」去点按钮
+  const slotDrag = await evaluate(() => {
+    var svg = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="250" height="350"><rect width="250" height="350" fill="red"/></svg>');
+    function setup(rows) {
+      S.feat.reimburse = false; S.feat.pasteMode = false; S.feat.photoMode = false;
+      S.files = ['A', 'B', 'C'].slice(0, rows).map(function(n) {
+        return createFileObj({ name: n + '.png', type: 'image', previewUrl: svg, ow: 250, oh: 350 });
+      });
+      S.layout = { cols: 1, rows: rows };
+      S.currentPage = 0;
+      document.getElementById('pageOrder').value = 'forward';
+      selectSlot(-1);
+      updatePreview();
+    }
+    function fire(el, type, x, y) {
+      el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, buttons: type === 'mouseup' ? 0 : 1 }));
+    }
+    function drag(fromIdx, toIdx, ratio) {
+      var slots = document.querySelectorAll('.invoice-slot');
+      var rf = slots[fromIdx].getBoundingClientRect(), rt = slots[toIdx].getBoundingClientRect();
+      var tx = rt.left + rt.width / 2, ty = rt.top + rt.height * ratio;
+      fire(slots[fromIdx], 'mousedown', rf.left + rf.width / 2, rf.top + rf.height / 2);
+      fire(document, 'mousemove', tx, rt.top + rt.height / 2);
+      fire(document, 'mousemove', tx, ty);
+      var state = {
+        zone: _slotDrag && _slotDrag.dropZone,
+        insertCls: slots[toIdx].classList.contains('drop-insert'),
+        hint: getComputedStyle(slots[toIdx], '::after').content.replace(/"/g, '')
+      };
+      fire(document, 'mouseup', tx, ty);
+      return { state: state, order: S.files.map(function(f) { return f.name; }).join(','), toast: document.getElementById('toast').textContent };
+    }
+    var out = {};
+    setup(2);
+    out.adjacentEdge = drag(1, 0, 0.1);
+    setup(3);
+    out.farInsert = drag(2, 0, 0.85);
+    return out;
+  });
+  equal([slotDrag.adjacentEdge.state.zone, slotDrag.adjacentEdge.state.insertCls, slotDrag.adjacentEdge.state.hint],
+    ['swap', false, '⇅ 松开即对调'], '相邻槽位边缘不显示插入，提示松开即对调');
+  equal([slotDrag.adjacentEdge.order, slotDrag.adjacentEdge.toast], ['B.png,A.png', '已互换位置'], '相邻槽位边缘松手按对调执行');
+  equal([slotDrag.farInsert.state.zone, slotDrag.farInsert.state.insertCls, slotDrag.farInsert.state.hint],
+    ['after', true, '松开即插入'], '非相邻槽位边缘提示松开即插入');
+  equal([slotDrag.farInsert.order, slotDrag.farInsert.toast], ['A.png,C.png,B.png', '已调整顺序'], '非相邻槽位边缘松手顺位插入');
 
   // 勾选变化同样改变排版成员：取消勾选的票移出排版，选中要么跟随、要么清空
   const checkState = await evaluate(() => {

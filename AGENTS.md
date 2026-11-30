@@ -4,7 +4,7 @@
 
 ## 项目概览
 
-- **版本**: v2.7.1（数据源 `package.json`，`npm run bump` 同步到 Cargo.toml + tauri.conf.json；`Cargo.lock` 的 `ticketchan` 包版本行需手动同步）
+- **版本**: v2.7.2（数据源 `package.json`，`npm run bump` 同步到 Cargo.toml + tauri.conf.json；`Cargo.lock` 的 `ticketchan` 包版本行需手动同步）
 - **技术栈**: Tauri 2.x (Rust) + 原生 HTML/CSS/JS（无框架、无打包）
 - **双版本**: 轻量版 / OCR 版（PP-OCRv6）；Cargo.toml 定义 `ocr` feature，`lib.rs` 按 `#[cfg(feature = "ocr")]` 条件注册命令，OCR 构建用 `tauri.ocr.conf.json` 叠加配置（仅追加 bundle.resources）
 - **目录结构**:
@@ -143,7 +143,7 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 printpdf
 
 **版面拖拽排序**（v2.5.0+，与单票偏移拖拽共用 `_slotDrag` 状态机 `mode:'move'`）：
 
-- 双手势：`updateDropTarget()` 按目标槽位主轴 25%/50%/25% 分区——边缘 before/after 顺位插入（`moveSlotInvoice`），中间对调（`swapSlotInvoices`）；落点 `elementFromPoint`
+- 双手势：`updateDropTarget()` 按目标槽位主轴 25%/50%/25% 分区——边缘 before/after 顺位插入（`moveSlotInvoice`），中间对调（`swapSlotInvoices`）；落点 `elementFromPoint`；**与源票相邻的目标槽位不分边缘/中间，一律按对调**（相邻顺位插入与对调结果等价、近侧插入是空操作，显示「插入」只会误导，issue #70）；列表拖拽同一规则（`updateListDropTarget`）
 - 有效落点仅限装有发票（含占位）的槽位，尾部空槽拒收；倒序打印时 before/after 反映射；跨槽松手回滚拖动产生的偏移（排序手势不得产生单票偏移）
 - ⚠️ `_dragHintShown` 必须在 layout.js 顶层声明——未声明时 ReferenceError 被 mousemove 事件边界吞掉，落点判定静默全灭
 - 尾部空槽临时占位（v2.5.1）：按下尾部第一个空槽拖动即 `insertTempPlaceholder()` 临时创建占位进链路，松手落实体之间=中间留白；无效落点/拖回尾部则销毁；`_slotSuppressClick` capture 阶段吞一次合成 click

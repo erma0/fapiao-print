@@ -952,6 +952,11 @@ function resolveSlotTarget(el, e) {
     if (di !== _slotDrag.activeLen) return { el: null, idx: -1, zone: '' };
     return { el: el, idx: idx, zone: 'tail' };
   }
+  // 与源票相邻的目标不区分边缘/中间：顺位插入的结果和对调完全一样（源在近侧时甚至是空操作），
+  // 再显示「插入」只会误导用户（issue #70）
+  if (Math.abs(di - (S.currentPage * _slotDrag.perPage + _slotDrag.idx)) === 1) {
+    return { el: el, idx: idx, zone: 'swap' };
+  }
   // 落点分区：主轴两端各 25% 为顺位插入，中间 50% 为对调
   var zone = ratio < 0.25 ? 'before' : ratio > 0.75 ? 'after' : 'swap';
   return { el: el, idx: idx, zone: zone };
@@ -997,7 +1002,7 @@ function showDragHint() {
     if (localStorage.getItem('ticketchan-drag-hint')) return;
     localStorage.setItem('ticketchan-drag-hint', '1');
   } catch (err) { return; }
-  toast('拖到发票边缘 = 顺位插入，拖到中间 = 两张对调', 4000);
+  toast('拖到边缘松开 = 顺位插入，拖到中间松开 = 两张对调', 4000);
 }
 
 // Swap invoice positions between two slots (slot idx → active array index)
