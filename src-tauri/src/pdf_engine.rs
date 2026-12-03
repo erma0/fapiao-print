@@ -5506,22 +5506,33 @@ fn extract_page_as_form_xobject(
 
     if let Ok(page_dict) = source.get_dictionary(page_id) {
         if let Ok(annots_obj) = page_dict.get(b"Annots") {
-            let annot_refs: Vec<lopdf::ObjectId> = match annots_obj {
-                lopdf::Object::Array(arr) => {
-                    arr.iter().filter_map(|o| {
-                        if let lopdf::Object::Reference(id) = o { Some(*id) } else { None }
-                    }).collect()
-                }
-                lopdf::Object::Reference(id) => vec![*id],
-                _ => vec![],
+            // /Annots 有三种合法形态：直接数组、指向数组的间接引用、单个注标字典；
+            // 数组元素既可以是间接引用，也可以内联字典。只认「直接数组 + 引用元素」
+            // 会让其它形态的印章整页丢失（导出 PDF 中全部印章消失）。
+            let mut annot_dicts: Vec<lopdf::Dictionary> = Vec::new();
+            let resolved_annots = match annots_obj {
+                lopdf::Object::Reference(id) => source.get_object(*id).ok(),
+                other => Some(other.clone()),
             };
+            match resolved_annots {
+                Some(lopdf::Object::Array(arr)) => {
+                    for item in arr.iter() {
+                        match item {
+                            lopdf::Object::Reference(id) => {
+                                if let Ok(d) = source.get_dictionary(*id) {
+                                    annot_dicts.push(d.clone());
+                                }
+                            }
+                            lopdf::Object::Dictionary(d) => annot_dicts.push(d.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+                Some(lopdf::Object::Dictionary(d)) => annot_dicts.push(d.clone()),
+                _ => {}
+            }
 
-            for (annot_idx, annot_id) in annot_refs.iter().enumerate() {
-                let annot_dict = match source.get_dictionary(*annot_id) {
-                    Ok(d) => d,
-                    Err(_) => continue,
-                };
-
+            for (annot_idx, annot_dict) in annot_dicts.iter().enumerate() {
                 // Skip hidden annotations (F bit 2 = Hidden)
                 if let Some(lopdf::Object::Integer(f)) = annot_dict.get(b"F").ok() {
                     if *f & 2 != 0 { continue; }
