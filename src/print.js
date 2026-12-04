@@ -315,17 +315,34 @@ async function doPrint() {
   if (printMode === 'confirm') {
     showPrintConfirm(files, s);
   } else if (printMode === 'pdfium') {
+    warnDuplexSeparators(files, s);
     await doPdfiumPrint(files, s);
   } else if (printMode === 'pdf') {
     // PDF 阅读器模式通过 ShellExecute printto 委托系统默认 PDF 阅读器打印,
     // Edge/Chrome 内置查看器不支持 printto 指定打印机,会 fallback 到 print 动词使用系统默认打印机。
-    // 当用户选了具体打印机时提示,引导改用 PDFium 静默打印。
-    if (s.printerName) {
-      toast('PDF阅读器模式可能无法切换打印机,建议改用「静默打印(PDFium)」');
+    // 双面设置同理无法下发，勾选了也控制不了。
+    if (s.duplex || s.printerName) {
+      toast(s.duplex
+        ? 'PDF阅读器模式无法控制双面打印，建议改用「静默打印(PDFium)」'
+        : 'PDF阅读器模式可能无法切换打印机,建议改用「静默打印(PDFium)」');
     }
     await doPdfReaderPrint(files, s);
   } else {
+    warnDuplexSeparators(files, s);
     await doSumatraPrint(files, s);
+  }
+}
+
+/**
+ * 双面 + 逐份会按源文件插入空白分隔页，让每份发票从新纸正面开始。
+ * 静默打印没有确认框，这里明确告知，避免用户以为「双面没生效」。
+ */
+function warnDuplexSeparators(files, s) {
+  if (!(s.duplex && s.collate)) return;
+  var pages = buildPages(files, s);
+  var sepPages = padDuplexSeparators(pages).length - pages.length;
+  if (sepPages > 0) {
+    toast('双面 + 逐份：已插入 ' + sepPages + ' 个空白页，每份从新纸正面开始（需连续双面可关闭「逐份打印」）');
   }
 }
 

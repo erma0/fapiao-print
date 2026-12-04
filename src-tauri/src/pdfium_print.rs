@@ -401,6 +401,12 @@ pub fn pdfium_vector_print(
     let dev_mode_buf = build_dev_mode(base_devmode.as_deref_mut(), copies, duplex, collate, color_mode, paper_w_mm, paper_h_mm)?;
     // 让驱动把改动合并进私有数据（尤其单/双面这类被驱动缓存的选项）
     let dev_mode_buf = merge_devmode_with_driver(printer_name, &dev_mode_buf);
+    // 合并后回读：打印机没有自动双面单元或驱动拒绝该选项时，dmDuplex 会被改回单面。
+    // 此时必须明说，否则用户只会看到「勾了双面却打单面」。
+    let duplex_rejected = duplex && unsafe {
+        let dm = dev_mode_buf.as_ptr() as *const DEVMODEW;
+        ((*dm).dmFields & DM_DUPLEX).0 == 0 || (*dm).dmDuplex.0 == DMDUP_SIMPLEX.0
+    };
     let dev_mode_ptr = dev_mode_buf.as_ptr() as *const DEVMODEW;
 
     let hdc = unsafe {
@@ -608,6 +614,9 @@ pub fn pdfium_vector_print(
         "PDFium打印完成: {} 页 → {}",
         pages_printed, printer_name
     );
+    if duplex_rejected {
+        msg.push_str("（打印机驱动未接受双面设置，已按单面输出，请确认打印机支持自动双面）");
+    }
     if !last_error.is_empty() {
         msg.push_str(&format!(" (部分警告: {})", last_error));
     }
