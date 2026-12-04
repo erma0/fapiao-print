@@ -1144,6 +1144,31 @@ function _extractNamesCrossLine(text, result) {
 }
 
 /**
+ * 合成被逐字拆分的标签（如「填开日期」被拆成 4 个单字词）。
+ * 只合并同一行、横向紧邻的词，返回命中标签模式的最后一个词（作坐标锚点）；未命中返回 null。
+ */
+function _findSplitLabelWord(words, labelPattern, maxLen) {
+  maxLen = maxLen || 10;
+  for (var i = 0; i < words.length; i++) {
+    var merged = '';
+    for (var j = i; j < words.length && j < i + maxLen; j++) {
+      if (j > i) {
+        var prev = words[j - 1];
+        var cur = words[j];
+        var tol = Math.max(prev.h || 0, cur.h || 0);
+        if (Math.abs(cur.cy - prev.cy) > tol * 0.5) break;  // 跨行
+        if (cur.cx <= prev.cx) break;                        // 非从左到右
+        if (cur.x - (prev.x + prev.w) > tol * 2) break;      // 中间有较大空隙
+      }
+      merged += (words[j].text || '').replace(/\s/g, '');
+      if (merged.length > 12) break;
+      if (labelPattern.test(merged)) return words[j];
+    }
+  }
+  return null;
+}
+
+/**
  * Find a value word near a label word using coordinates.
  * Strategy: Look for valuePattern-matching words that are:
  *   1. To the right of the label (horizontal layout), or
@@ -1157,6 +1182,11 @@ function _findValueByLabelCoords(words, labelPattern, valuePattern) {
   var labelWords = words.filter(function(w) {
     return labelPattern.test(w.text) || labelPattern.test(w.normText);
   });
+  // 标签被逐字拆分时（每字一个词），按行合成后再作锚点
+  if (labelWords.length === 0) {
+    var splitLabel = _findSplitLabelWord(words, labelPattern);
+    if (splitLabel) labelWords = [splitLabel];
+  }
   if (labelWords.length === 0) return '';
 
   // For each label, find nearby value words
@@ -1178,7 +1208,9 @@ function _findValueByLabelCoords(words, labelPattern, valuePattern) {
       // Horizontal layout: value is to the right, on same line or adjacent line
       // Relaxed y threshold (20px) to handle PDFs where label and value are
       // in separate text blocks with slight vertical offset (e.g., 8.6px)
-      var isHorizontal = dx > 0 && adx < 350 && ady < 20;
+      // 横向距离上限按字高缩放：高分辨率渲染（如行程单 300dpi）里标签与值相距远超 350px
+      var maxDx = Math.max(350, (label.h || 0) * 8);
+      var isHorizontal = dx > 0 && adx < maxDx && ady < 20;
       // Vertical layout: value is below, within reasonable distance
       var isVertical = dy > 0 && dy < 100 && adx < 80;
 

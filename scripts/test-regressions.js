@@ -202,6 +202,28 @@ async function run() {
     buyerCc: '91310000123456789A',
   }, 'issue #68 航空行程单的号码/日期/税额/购方');
 
+  // issue #68 补充：文字层把「填开日期」拆成 4 个单字词，页面为高分辨率（字高 ~98px），
+  // 标签到值横向距离超过固定阈值，且页面另有乘机/有效期日期干扰，必须按坐标取填开日期。
+  const airSplitDate = await evaluate(() => {
+    var rows = [
+      [['2026年10月14日', 3232, 1789, 700, 95]],
+      [['2027年10月13日', 6067, 1786, 700, 95]],
+      [['填', 5941.6, 3367.1, 98.4, 98.4], ['开', 6030.1, 3367.1, 98.4, 98.4],
+        ['日', 6118.6, 3367.1, 98.4, 98.4], ['期', 6207.2, 3367.1, 98.4, 98.4],
+        ['：', 6295.7, 3367.1, 98.4, 98.4], ['2026年10月15日', 6351.7, 3376.1, 607.5, 86.8]],
+    ];
+    var input = {
+      imgW: 7545, imgH: 4379, text: '2026年10月14日\n2027年10月13日\n2026年10月15日\n填 开 日 期 ：',
+      lines: rows.map(function(line) {
+        return { confidence: 1, words: line.map(function(r) {
+          return { text: r[0], x: r[1], y: r[2], w: r[3], h: r[4] };
+        }) };
+      }),
+    };
+    return extractByCoordinates(input).invoiceDate;
+  });
+  equal(airSplitDate, '2026-10-15', 'issue #68 行程单拆字填开日期');
+
   const remarks = await evaluate(() => {
     function extract(withRemark) {
       var rows = [['价税合计（大写）', 40, 400, 120], ['（小写）', 650, 400, 60],
