@@ -92,8 +92,10 @@ async fn open_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String>
 /// Parse OFD file: returns SVG vector rendering + structured invoice data from XML.
 /// Skips OCR — invoice fields are extracted directly from OFD metadata.
 #[command]
-fn parse_ofd(ofd_path: String) -> Result<invoice_engine::OfdResult, String> {
-    invoice_engine::parse_ofd_file(&ofd_path)
+async fn parse_ofd(ofd_path: String) -> Result<invoice_engine::OfdResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        invoice_engine::parse_ofd_file(&ofd_path)
+    }).await.map_err(|e| format!("OFD 解析任务失败: {}", e))?
 }
 
 /// Parse standalone XML 数电票 file: extracts structured invoice data.
@@ -109,36 +111,38 @@ async fn parse_xml_invoice(xml_path: String) -> Result<invoice_engine::XmlInvoic
 /// Fallback: extract OFD pages as bitmap images (legacy path).
 /// Used when parse_ofd fails (e.g., vector-only OFD with no parseable XML).
 #[command]
-fn open_ofd_images(ofd_path: String) -> Result<Vec<FileData>, String> {
-    let path = std::path::Path::new(&ofd_path);
-    let name = path.file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    let stem = path.file_stem()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| name.clone());
-    let size = path.metadata().ok().map(|m| m.len()).unwrap_or(0);
+async fn open_ofd_images(ofd_path: String) -> Result<Vec<FileData>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = std::path::Path::new(&ofd_path);
+        let name = path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let stem = path.file_stem()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| name.clone());
+        let size = path.metadata().ok().map(|m| m.len()).unwrap_or(0);
 
-    let images = invoice_engine::extract_ofd_images_raw(&ofd_path)?;
-    let mut results = Vec::new();
-    for (idx, img) in images.iter().enumerate() {
-        let base_name = stem.as_str();
-        results.push(FileData {
-            name: if images.len() > 1 {
-                format!("{}_第{}页.ofd", base_name, idx + 1)
-            } else {
-                name.clone()
-            },
-            ext: img.ext.clone(),
-            size,
-            data_url: img.data_url.clone(),
-            path: None,
-            orig_w: Some(img.width),
-            orig_h: Some(img.height),
-            thumb_url: String::new(),
-        });
-    }
-    Ok(results)
+        let images = invoice_engine::extract_ofd_images_raw(&ofd_path)?;
+        let mut results = Vec::new();
+        for (idx, img) in images.iter().enumerate() {
+            let base_name = stem.as_str();
+            results.push(FileData {
+                name: if images.len() > 1 {
+                    format!("{}_第{}页.ofd", base_name, idx + 1)
+                } else {
+                    name.clone()
+                },
+                ext: img.ext.clone(),
+                size,
+                data_url: img.data_url.clone(),
+                path: None,
+                orig_w: Some(img.width),
+                orig_h: Some(img.height),
+                thumb_url: String::new(),
+            });
+        }
+        Ok::<_, String>(results)
+    }).await.map_err(|e| format!("OFD 图片提取任务失败: {}", e))?
 }
 
 /// List available printers
@@ -176,8 +180,10 @@ async fn render_pdf_pages_pdfium(pdf_path: String, dpi: Option<u32>, use_jpeg: O
 }
 
 #[command]
-fn check_winrt_pdf() -> bool {
-    pdf_engine::check_winrt_pdf_available()
+async fn check_winrt_pdf() -> bool {
+    tauri::async_runtime::spawn_blocking(pdf_engine::check_winrt_pdf_available)
+        .await
+        .unwrap_or(false)
 }
 
 /// Open a file with the default application (for auto-opening saved PDFs)
