@@ -2475,7 +2475,7 @@ function runClarityAudit() {
   // 这里补回 request 供 Rust 的清晰度体检判定 ⚠ 徽章
   req.settings.enhanceMinDpi = parseFloat(document.getElementById('enhanceMinDpi').value) || 250;
 
-  invoke('audit_clarity', { request: req }).then(function (list) {
+  invoke('audit_clarity', { request: toIpcRequest(req) }).then(function (list) {
     var keys = req._specKeys || [];
     _clarityMap = {};
     var low = 0;
