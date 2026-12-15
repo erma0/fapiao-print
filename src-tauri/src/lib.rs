@@ -75,7 +75,7 @@ fn show_error_dialog(message: &str) {
 }
 use pdf_engine::{PrinterInfo, FileData, RenderedPage, ComGuard, LayoutRenderRequest, PdfTextResult};
 #[cfg(feature = "ocr")]
-use pdf_engine::{OcrResult, RenderedOcrPage};
+use pdf_engine::OcrResult;
 
 // =====================================================
 // Tauri Commands
@@ -177,18 +177,6 @@ async fn render_pdf_pages_pdfium(pdf_path: String, dpi: Option<u32>, use_jpeg: O
 #[command]
 fn check_winrt_pdf() -> bool {
     pdf_engine::check_winrt_pdf_available()
-}
-
-/// Render PDF pages AND run OCR in one pass — avoids IPC round-trip.
-/// Returns preview images + OCR results together.
-#[cfg(feature = "ocr")]
-#[command]
-fn render_and_ocr_pdf(pdf_path: String, dpi: Option<u32>, ocr_precision: Option<String>) -> Result<Vec<RenderedOcrPage>, String> {
-    use std::sync::atomic::Ordering;
-    if pdf_engine::SHUTTING_DOWN.load(Ordering::SeqCst) {
-        return Err("应用正在关闭".to_string());
-    }
-    pdf_engine::render_and_ocr_pdf(&pdf_path, dpi.unwrap_or(pdf_engine::RENDER_DPI), ocr_precision.as_deref())
 }
 
 /// Open a file with the default application (for auto-opening saved PDFs)
@@ -1665,7 +1653,6 @@ pub fn run() {
         render_pdf_pages,
         render_pdf_pages_pdfium,
         check_winrt_pdf,
-        render_and_ocr_pdf,
         open_url,
         open_file,
         copy_file,

@@ -30,7 +30,6 @@ dirs = "5"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }
 ab_glyph = "0.2"
-printpdf = { version = "0.9", default-features = false, features = ["images"] }
 lopdf = "0.39"
 encoding_rs = "0.8"
 rayon = "1.10"
