@@ -5474,9 +5474,17 @@ pub(crate) fn encode_image_to_jpeg_bytes(img: &image::DynamicImage) -> Result<Ve
 pub(crate) fn encode_jpeg_with_quality(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
     use image::codecs::jpeg::JpegEncoder;
 
-    let normalized = normalize_for_jpeg(img.clone());
+    // 8 位格式零拷贝；16 位 / 浮点等 JPEG 不支持的高精度格式先归一
+    let owned = match img {
+        image::DynamicImage::ImageRgb8(_)
+        | image::DynamicImage::ImageRgba8(_)
+        | image::DynamicImage::ImageLuma8(_)
+        | image::DynamicImage::ImageLumaA8(_) => None,
+        _ => Some(normalize_for_jpeg(img.clone())),
+    };
+    let normalized = owned.as_ref().unwrap_or(img);
     let rgb_buf;
-    let target: &image::DynamicImage = match &normalized {
+    let target: &image::DynamicImage = match normalized {
         image::DynamicImage::ImageRgba8(buf) => {
             let w = buf.width();
             let h = buf.height();
@@ -5516,7 +5524,7 @@ pub(crate) fn encode_jpeg_with_quality(img: &image::DynamicImage, quality: u8) -
             rgb_buf = image::DynamicImage::from(luma);
             &rgb_buf
         }
-        _ => &normalized,
+        _ => normalized,
     };
 
     let mut buf = Vec::new();
