@@ -6172,6 +6172,13 @@ fn generate_pdf_passthrough(
     // Global ObjectId remapping: source (doc_path, ObjectId) → output ObjectId
     let mut global_id_maps: std::collections::HashMap<String, std::collections::HashMap<lopdf::ObjectId, lopdf::ObjectId>> =
         std::collections::HashMap::new();
+    // 跨页/多份复用：同一图片或同一 PDF 页只提取/编码一次，生成结果引用同一 XObject
+    let mut form_xobj_cache: std::collections::HashMap<(String, u32, Option<(TrimBox, u32, u32)>), (lopdf::ObjectId, f32, f32)> =
+        std::collections::HashMap::new();
+    let mut image_xobj_cache: std::collections::HashMap<(usize, i32), (lopdf::ObjectId, f32, f32)> =
+        std::collections::HashMap::new();
+    // 水印整份 PDF 只渲染/压缩一次
+    let mut watermark_xobj: Option<(lopdf::ObjectId, u32, u32)> = None;
 
     // Create the Pages tree object
     let pages_id = output_doc.new_object_id();
@@ -6265,37 +6272,41 @@ fn generate_pdf_passthrough(
                     Some(idx) => idx,
                     None => continue,
                 };
-
-                // Load source PDF (cached)
-                if !source_cache.contains_key(pdf_path) {
-                    let source = lopdf::Document::load(pdf_path)
-                        .map_err(|e| format!("加载源PDF失败 {}: {}", pdf_path, e))?;
-                    source_cache.insert(pdf_path.clone(), source);
-                    global_id_maps.insert(pdf_path.clone(), std::collections::HashMap::new());
-                }
-                let source = source_cache.get_mut(pdf_path).unwrap();
-                let id_map = global_id_maps.get_mut(pdf_path).unwrap();
-
-                // Find the source page ObjectId (lopdf uses 1-based page numbers)
-                let pages = source.get_pages();
-                let source_page_id = pages.get(&(page_idx_in_pdf + 1))
-                    .copied()
-                    .ok_or_else(|| format!("PDF页面{}不存在 (文件: {})", page_idx_in_pdf + 1, pdf_path))?;
-
-                // Extract as Form XObject (vector quality preserved).
                 // 白边裁剪开启时按前端传来的裁剪框做矢量裁切（整页 → 裁剪框）。
                 let trim = if request.settings.trim_white.unwrap_or(false) {
                     file.trim_box.map(|b| (b, file.ow, file.oh))
                 } else {
                     None
                 };
-                extract_page_as_form_xobject(
-                    source, source_page_id, &mut output_doc, id_map, trim
-                )?
+                let cache_key = (pdf_path.clone(), page_idx_in_pdf, trim);
+                if let Some(cached) = form_xobj_cache.get(&cache_key) {
+                    *cached
+                } else {
+                    // Load source PDF (cached)
+                    if !source_cache.contains_key(pdf_path) {
+                        let source = lopdf::Document::load(pdf_path)
+                            .map_err(|e| format!("加载源PDF失败 {}: {}", pdf_path, e))?;
+                        source_cache.insert(pdf_path.clone(), source);
+                        global_id_maps.insert(pdf_path.clone(), std::collections::HashMap::new());
+                    }
+                    let source = source_cache.get_mut(pdf_path).unwrap();
+                    let id_map = global_id_maps.get_mut(pdf_path).unwrap();
+
+                    // Find the source page ObjectId (lopdf uses 1-based page numbers)
+                    let pages = source.get_pages();
+                    let source_page_id = pages.get(&(page_idx_in_pdf + 1))
+                        .copied()
+                        .ok_or_else(|| format!("PDF页面{}不存在 (文件: {})", page_idx_in_pdf + 1, pdf_path))?;
+
+                    // Extract as Form XObject (vector quality preserved).
+                    let result = extract_page_as_form_xobject(
+                        source, source_page_id, &mut output_doc, id_map, trim
+                    )?;
+                    form_xobj_cache.insert(cache_key, result);
+                    result
+                }
             } else {
-                // Image/OFD path → encode as FlateDecode (lossless) Image XObject
-                // FlateDecode matches the original printpdf behavior — no JPEG quality loss.
-                // For a print-focused tool, text sharpness matters more than file size.
+                // Image/OFD path → encoded Image XObject
                 let source = match sources.get(file_idx).and_then(|s| s.as_ref()) {
                     Some(s) => s,
                     None => {
@@ -6309,11 +6320,20 @@ fn generate_pdf_passthrough(
                 } else {
                     None
                 };
-                match image_to_lopdf_xobject(source, slot.rotation, &mut output_doc, trim) {
-                    Ok(result) => result,
-                    Err(e) => {
-                        log::warn!("lopdf hybrid: image slot {} encode failed: {}, skipping", file_idx, e);
-                        continue;
+                let rot_key = ((slot.rotation % 360) + 360) % 360;
+                let cache_key = (file_idx, rot_key);
+                if let Some(cached) = image_xobj_cache.get(&cache_key) {
+                    *cached
+                } else {
+                    match image_to_lopdf_xobject(source, slot.rotation, &mut output_doc, trim) {
+                        Ok(result) => {
+                            image_xobj_cache.insert(cache_key, result);
+                            result
+                        }
+                        Err(e) => {
+                            log::warn!("lopdf hybrid: image slot {} encode failed: {}, skipping", file_idx, e);
+                            continue;
+                        }
                     }
                 }
             };
@@ -6540,124 +6560,128 @@ fn generate_pdf_passthrough(
         if request.settings.watermark {
             let wm_text = request.settings.watermark_text.clone().unwrap_or_default();
             if !wm_text.is_empty() {
-                let wm_color = request.settings.watermark_color.clone();
-                let wm_opacity = request.settings.watermark_opacity;
-                let wm_size = request.settings.watermark_size;
-                let wm_angle = request.settings.watermark_angle;
-                if let Some((png_bytes, _w, _h)) = render_watermark(&text_font, &wm_text, &wm_color, wm_opacity, wm_size, wm_angle) {
-                    match image::load_from_memory(&png_bytes) {
-                        Ok(rgba_img) => {
-                            let rgba_img = rgba_img.to_rgba8();
-                            let (w, h) = rgba_img.dimensions();
-                            let alpha_bytes: Vec<u8> = rgba_img.pixels().map(|p| p[3]).collect();
-                            let rgb_bytes: Vec<u8> = rgba_img.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
+                if watermark_xobj.is_none() {
+                    let wm_color = request.settings.watermark_color.clone();
+                    let wm_opacity = request.settings.watermark_opacity;
+                    let wm_size = request.settings.watermark_size;
+                    let wm_angle = request.settings.watermark_angle;
+                    if let Some((png_bytes, _w, _h)) = render_watermark(&text_font, &wm_text, &wm_color, wm_opacity, wm_size, wm_angle) {
+                        match image::load_from_memory(&png_bytes) {
+                            Ok(rgba_img) => {
+                                let rgba_img = rgba_img.to_rgba8();
+                                let (w, h) = rgba_img.dimensions();
+                                let alpha_bytes: Vec<u8> = rgba_img.pixels().map(|p| p[3]).collect();
+                                let rgb_bytes: Vec<u8> = rgba_img.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
 
-                            use lopdf::Dictionary as LopdfDict;
-                            let smask_dict = LopdfDict::from_iter(vec![
-                                ("Type", lopdf::Object::Name(b"XObject".to_vec())),
-                                ("Subtype", lopdf::Object::Name(b"Image".to_vec())),
-                                ("Width", lopdf::Object::Integer(w as i64)),
-                                ("Height", lopdf::Object::Integer(h as i64)),
-                                ("ColorSpace", lopdf::Object::Name(b"DeviceGray".to_vec())),
-                                ("BitsPerComponent", lopdf::Object::Integer(8)),
-                            ]);
-                            let smask_stream = lopdf::Stream::new(smask_dict, alpha_bytes).with_compression(true);
-                            let smask_id = output_doc.add_object(smask_stream);
+                                use lopdf::Dictionary as LopdfDict;
+                                let smask_dict = LopdfDict::from_iter(vec![
+                                    ("Type", lopdf::Object::Name(b"XObject".to_vec())),
+                                    ("Subtype", lopdf::Object::Name(b"Image".to_vec())),
+                                    ("Width", lopdf::Object::Integer(w as i64)),
+                                    ("Height", lopdf::Object::Integer(h as i64)),
+                                    ("ColorSpace", lopdf::Object::Name(b"DeviceGray".to_vec())),
+                                    ("BitsPerComponent", lopdf::Object::Integer(8)),
+                                ]);
+                                let smask_stream = lopdf::Stream::new(smask_dict, alpha_bytes).with_compression(true);
+                                let smask_id = output_doc.add_object(smask_stream);
 
-                            let img_dict = LopdfDict::from_iter(vec![
-                                ("Type", lopdf::Object::Name(b"XObject".to_vec())),
-                                ("Subtype", lopdf::Object::Name(b"Image".to_vec())),
-                                ("Width", lopdf::Object::Integer(w as i64)),
-                                ("Height", lopdf::Object::Integer(h as i64)),
-                                ("ColorSpace", lopdf::Object::Name(b"DeviceRGB".to_vec())),
-                                ("BitsPerComponent", lopdf::Object::Integer(8)),
-                                ("SMask", lopdf::Object::Reference(smask_id)),
-                            ]);
-                            let img_stream = lopdf::Stream::new(img_dict, rgb_bytes).with_compression(true);
-                            let wm_xobj_id = output_doc.add_object(img_stream);
-
-                            for slot_idx in filled_slot_indices.iter() {
-                                let slot_idx = *slot_idx;
-                                if slot_idx >= slot_positions.len() {
-                                    continue;
-                                }
-                                let slot = &slot_positions[slot_idx];
-                                let img_w_pt = w as f32 * 72.0 / RENDER_DPI as f32;
-                                let img_h_pt = h as f32 * 72.0 / RENDER_DPI as f32;
-                                let mut x_pt = slot.x_mm * MM_TO_PT + (slot.w_mm * MM_TO_PT - img_w_pt) / 2.0;
-                                let mut y_pt = slot.y_mm * MM_TO_PT + (slot.h_mm * MM_TO_PT - img_h_pt) / 2.0;
-
-                                // 报销单模式：发票纵向贴段顶、水平按 reimburse_align，水印须跟随图像中心而非 slot 中心，
-                                // 定位公式与 build_nup_content_stream 的 reimburse 分支一致
-                                if request.settings.reimburse_mode {
-                                    if let Some(fx_pos) = page_form_xobjs.iter().position(|(idx, _, _, _)| *idx == slot_idx) {
-                                        let (_, _, src_w_pt, src_h_pt) = &page_form_xobjs[fx_pos];
-                                        let adj = slot_adjustments.get(fx_pos);
-                                        let rot = adj.map(|a| ((a.rotation % 360) + 360) % 360).unwrap_or(0);
-                                        let (vis_w, vis_h) = if rot == 90 || rot == 270 { (*src_h_pt, *src_w_pt) } else { (*src_w_pt, *src_h_pt) };
-                                        let slot_w_pt = slot.w_mm * MM_TO_PT;
-                                        let slot_h_pt = slot.h_mm * MM_TO_PT;
-                                        let (mut scx, mut scy) = match request.settings.fit_mode.as_str() {
-                                            "fill" => (slot_w_pt / vis_w, slot_h_pt / vis_h),
-                                            "original" => (1.0, 1.0),
-                                            "custom" => {
-                                                let c = (slot_w_pt / vis_w).min(slot_h_pt / vis_h) * request.settings.custom_scale;
-                                                (c, c)
-                                            }
-                                            _ => {
-                                                let c = (slot_w_pt / vis_w).min(slot_h_pt / vis_h);
-                                                (c, c)
-                                            }
-                                        };
-                                        if let Some(a) = adj {
-                                            if a.scale != 1.0 { scx *= a.scale; scy *= a.scale; }
-                                        }
-                                        let draw_w = vis_w * scx;
-                                        let draw_h = vis_h * scy;
-                                        let mut ox = slot.x_mm * MM_TO_PT
-                                            + reimburse_align_offset(&request.settings, slot_w_pt, draw_w);
-                                        let mut oy = slot.y_mm * MM_TO_PT + (slot_h_pt - draw_h);
-                                        if let Some(a) = adj {
-                                            if a.offset_x != 0.0 { ox += a.offset_x * MM_TO_PT; }
-                                            if a.offset_y != 0.0 { oy -= a.offset_y * MM_TO_PT; }
-                                        }
-                                        x_pt = ox + (draw_w - img_w_pt) / 2.0;
-                                        y_pt = oy + (draw_h - img_h_pt) / 2.0;
-                                    }
-                                }
-
-                                use lopdf::content::Operation;
-                                let name = format!("Wm{}", page_idx * 100 + slot_idx);
-                                let mut wm_ops = Vec::new();
-                                wm_ops.push(Operation { operator: "q".into(), operands: vec![] });
-                                wm_ops.push(Operation { operator: "cm".into(), operands: vec![
-                                    lopdf::Object::Real(img_w_pt),
-                                    lopdf::Object::Real(0.0),
-                                    lopdf::Object::Real(0.0),
-                                    lopdf::Object::Real(img_h_pt),
-                                    lopdf::Object::Real(x_pt),
-                                    lopdf::Object::Real(y_pt),
-                                ]});
-                                wm_ops.push(Operation { operator: "Do".into(), operands: vec![
-                                    lopdf::Object::Name(name.clone().into_bytes()),
-                                ]});
-                                wm_ops.push(Operation { operator: "Q".into(), operands: vec![] });
-
-                                let wm_content = lopdf::content::Content { operations: wm_ops };
-                                if let Ok(wm_bytes) = wm_content.encode() {
-                                    if !content_bytes.is_empty() {
-                                        content_bytes.push(b'\n');
-                                    }
-                                    content_bytes.extend_from_slice(&wm_bytes);
-                                    xobj_names.push((name.into_bytes(), wm_xobj_id));
-                                }
+                                let img_dict = LopdfDict::from_iter(vec![
+                                    ("Type", lopdf::Object::Name(b"XObject".to_vec())),
+                                    ("Subtype", lopdf::Object::Name(b"Image".to_vec())),
+                                    ("Width", lopdf::Object::Integer(w as i64)),
+                                    ("Height", lopdf::Object::Integer(h as i64)),
+                                    ("ColorSpace", lopdf::Object::Name(b"DeviceRGB".to_vec())),
+                                    ("BitsPerComponent", lopdf::Object::Integer(8)),
+                                    ("SMask", lopdf::Object::Reference(smask_id)),
+                                ]);
+                                let img_stream = lopdf::Stream::new(img_dict, rgb_bytes).with_compression(true);
+                                let wm_xobj_id = output_doc.add_object(img_stream);
+                                watermark_xobj = Some((wm_xobj_id, w, h));
                             }
-                            log::info!("lopdf hybrid: page {} watermark added", page_idx);
-                        }
-                        Err(e) => {
-                            log::warn!("lopdf hybrid: page {} watermark decode failed: {}", page_idx, e);
+                            Err(e) => {
+                                log::warn!("lopdf hybrid: page {} watermark decode failed: {}", page_idx, e);
+                            }
                         }
                     }
+                }
+                if let Some((wm_xobj_id, w, h)) = watermark_xobj {
+                    for slot_idx in filled_slot_indices.iter() {
+                        let slot_idx = *slot_idx;
+                        if slot_idx >= slot_positions.len() {
+                            continue;
+                        }
+                        let slot = &slot_positions[slot_idx];
+                        let img_w_pt = w as f32 * 72.0 / RENDER_DPI as f32;
+                        let img_h_pt = h as f32 * 72.0 / RENDER_DPI as f32;
+                        let mut x_pt = slot.x_mm * MM_TO_PT + (slot.w_mm * MM_TO_PT - img_w_pt) / 2.0;
+                        let mut y_pt = slot.y_mm * MM_TO_PT + (slot.h_mm * MM_TO_PT - img_h_pt) / 2.0;
+
+                        // 报销单模式：发票纵向贴段顶、水平按 reimburse_align，水印须跟随图像中心而非 slot 中心，
+                        // 定位公式与 build_nup_content_stream 的 reimburse 分支一致
+                        if request.settings.reimburse_mode {
+                            if let Some(fx_pos) = page_form_xobjs.iter().position(|(idx, _, _, _)| *idx == slot_idx) {
+                                let (_, _, src_w_pt, src_h_pt) = &page_form_xobjs[fx_pos];
+                                let adj = slot_adjustments.get(fx_pos);
+                                let rot = adj.map(|a| ((a.rotation % 360) + 360) % 360).unwrap_or(0);
+                                let (vis_w, vis_h) = if rot == 90 || rot == 270 { (*src_h_pt, *src_w_pt) } else { (*src_w_pt, *src_h_pt) };
+                                let slot_w_pt = slot.w_mm * MM_TO_PT;
+                                let slot_h_pt = slot.h_mm * MM_TO_PT;
+                                let (mut scx, mut scy) = match request.settings.fit_mode.as_str() {
+                                    "fill" => (slot_w_pt / vis_w, slot_h_pt / vis_h),
+                                    "original" => (1.0, 1.0),
+                                    "custom" => {
+                                        let c = (slot_w_pt / vis_w).min(slot_h_pt / vis_h) * request.settings.custom_scale;
+                                        (c, c)
+                                    }
+                                    _ => {
+                                        let c = (slot_w_pt / vis_w).min(slot_h_pt / vis_h);
+                                        (c, c)
+                                    }
+                                };
+                                if let Some(a) = adj {
+                                    if a.scale != 1.0 { scx *= a.scale; scy *= a.scale; }
+                                }
+                                let draw_w = vis_w * scx;
+                                let draw_h = vis_h * scy;
+                                let mut ox = slot.x_mm * MM_TO_PT
+                                    + reimburse_align_offset(&request.settings, slot_w_pt, draw_w);
+                                let mut oy = slot.y_mm * MM_TO_PT + (slot_h_pt - draw_h);
+                                if let Some(a) = adj {
+                                    if a.offset_x != 0.0 { ox += a.offset_x * MM_TO_PT; }
+                                    if a.offset_y != 0.0 { oy -= a.offset_y * MM_TO_PT; }
+                                }
+                                x_pt = ox + (draw_w - img_w_pt) / 2.0;
+                                y_pt = oy + (draw_h - img_h_pt) / 2.0;
+                            }
+                        }
+
+                        use lopdf::content::Operation;
+                        let name = format!("Wm{}", page_idx * 100 + slot_idx);
+                        let mut wm_ops = Vec::new();
+                        wm_ops.push(Operation { operator: "q".into(), operands: vec![] });
+                        wm_ops.push(Operation { operator: "cm".into(), operands: vec![
+                            lopdf::Object::Real(img_w_pt),
+                            lopdf::Object::Real(0.0),
+                            lopdf::Object::Real(0.0),
+                            lopdf::Object::Real(img_h_pt),
+                            lopdf::Object::Real(x_pt),
+                            lopdf::Object::Real(y_pt),
+                        ]});
+                        wm_ops.push(Operation { operator: "Do".into(), operands: vec![
+                            lopdf::Object::Name(name.clone().into_bytes()),
+                        ]});
+                        wm_ops.push(Operation { operator: "Q".into(), operands: vec![] });
+
+                        let wm_content = lopdf::content::Content { operations: wm_ops };
+                        if let Ok(wm_bytes) = wm_content.encode() {
+                            if !content_bytes.is_empty() {
+                                content_bytes.push(b'\n');
+                            }
+                            content_bytes.extend_from_slice(&wm_bytes);
+                            xobj_names.push((name.into_bytes(), wm_xobj_id));
+                        }
+                    }
+                    log::info!("lopdf hybrid: page {} watermark added", page_idx);
                 }
             }
         }
@@ -6831,19 +6855,21 @@ fn generate_pdf_passthrough(
     ]));
     output_doc.trailer.set("Root", lopdf::Object::Reference(catalog_id));
 
-    // Save
+    // Save (stream directly to disk, avoiding a full-size intermediate Vec copy)
     if let Some(ref cb) = &on_progress {
         cb("save", 0, 1);
     }
-    let mut pdf_buf = Vec::new();
-    output_doc.save_to(&mut pdf_buf)
-        .map_err(|e| format!("PDF保存失败: {}", e))?;
     // Ensure parent directory exists (e.g. temp dir may not be created yet)
     if let Some(parent) = output_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(output_path, &pdf_buf)
-        .map_err(|e| format!("写入文件失败: {}", e))?;
+    let out_file = std::fs::File::create(output_path)
+        .map_err(|e| format!("创建文件失败: {}", e))?;
+    let mut writer = std::io::BufWriter::new(out_file);
+    output_doc.save_to(&mut writer)
+        .map_err(|e| format!("PDF保存失败: {}", e))?;
+    use std::io::Write;
+    writer.flush().map_err(|e| format!("写入文件失败: {}", e))?;
     if let Some(ref cb) = &on_progress {
         cb("save", 1, 1);
     }
