@@ -320,6 +320,9 @@ pub struct FileData {
     /// Original image height in pixels (before thumbnail downscaling).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orig_h: Option<u32>,
+    /// 侧栏列表用小缩略图（data URL，最长边约 180px）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thumb_url: String,
 }
 
 /// Rendered PDF page image
@@ -336,6 +339,9 @@ pub struct RenderedPage {
     /// Image format: "png" or "jpeg"
     #[serde(default)]
     pub format: String,
+    /// 侧栏列表用小缩略图（data URL，最长边约 180px）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thumb_data_url: String,
 }
 
 // =====================================================
@@ -390,13 +396,20 @@ pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Resu
         // Size is in device-independent pixels (96 DPI base)
         let size = page.Size().map_err(|e| format!("获取第{}页尺寸失败: {}", i + 1, e))?;
         
-        // For preview, use requested DPI directly without adaptive scaling
-        // Adaptive scaling is only needed for print quality output
+        // For preview, use requested DPI capped by pixel budget
+        // （大物理尺寸页面按 150DPI 会渲染出 8MP 级图片，预览无需这么大）
         let effective_dpi = dpi;
-        
         let scale = effective_dpi as f32 / 96.0;
-        let dest_w = (size.Width * scale) as u32;
-        let dest_h = (size.Height * scale) as u32;
+        let mut dest_w = (size.Width * scale) as u32;
+        let mut dest_h = (size.Height * scale) as u32;
+        let mut render_dpi = effective_dpi;
+        let longest = dest_w.max(dest_h);
+        if longest > PREVIEW_MAX_LONG_SIDE {
+            let cap_scale = PREVIEW_MAX_LONG_SIDE as f32 / longest as f32;
+            dest_w = ((dest_w as f32 * cap_scale).round() as u32).max(1);
+            dest_h = ((dest_h as f32 * cap_scale).round() as u32).max(1);
+            render_dpi = (effective_dpi as f32 * cap_scale).round().max(1.0) as u32;
+        }
 
         // Set up render options
         let options = PdfPageRenderOptions::new().map_err(|e| format!("创建渲染选项失败: {}", e))?;
@@ -439,28 +452,30 @@ pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Resu
         drop(page);
 
         // Encode to JPEG if requested
-        let (data_url, format) = if use_jpeg {
+        let (data_url, format, thumb_data_url) = if use_jpeg {
             let img = image::load_from_memory(&png_data)
                 .map_err(|e| format!("解码PNG失败: {}", e))?;
+            let thumb_data_url = encode_thumbnail_jpeg_max(&img, SIDEBAR_THUMB_MAX_DIM).unwrap_or_default();
             let mut jpeg_buf = std::io::Cursor::new(Vec::new());
             img.write_to(&mut jpeg_buf, image::ImageFormat::Jpeg)
                 .map_err(|e| format!("JPEG编码失败: {}", e))?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_buf.into_inner());
-            (format!("data:image/jpeg;base64,{}", b64), "jpeg".to_string())
+            (format!("data:image/jpeg;base64,{}", b64), "jpeg".to_string(), thumb_data_url)
         } else {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&png_data);
-            (format!("data:image/png;base64,{}", b64), "png".to_string())
+            (format!("data:image/png;base64,{}", b64), "png".to_string(), String::new())
         };
 
-        log::info!("Rendered page {} ({}x{}) @ {}dpi, format={}", i + 1, dest_w, dest_h, effective_dpi, format);
+        log::info!("Rendered page {} ({}x{}) @ {}dpi, format={}", i + 1, dest_w, dest_h, render_dpi, format);
         
         results.push(RenderedPage {
             index: i,
             image_data_url: data_url,
             width: dest_w,
             height: dest_h,
-            render_dpi: effective_dpi,
+            render_dpi,
             format,
+            thumb_data_url,
         });
     }
 
@@ -514,58 +529,41 @@ pub(crate) fn render_pdf_pages_pdfium(pdf_path: &str, dpi: u32, use_jpeg: bool) 
     let pdf_bytes = std::fs::read(pdf_path)
         .map_err(|e| format!("读取PDF文件失败: {}", e))?;
 
-    let images = crate::pdfium_print::render_pdf_to_images(&pdf_bytes, dpi, None)?;
-
-    let results: Vec<RenderedPage> = images.into_iter().map(|img| {
-        // Convert PNG to JPEG if requested
-        if use_jpeg && img.image_data_url.starts_with("data:image/png;base64,") {
-            let (data_url, format) = match convert_png_data_url_to_jpeg(&img.image_data_url) {
-                Ok((url, fmt)) => (url, fmt),
-                Err(e) => {
-                    log::warn!("JPEG conversion failed, falling back to PNG: {}", e);
-                    (img.image_data_url, "png".to_string())
-                }
+    use base64::Engine;
+    let mut results = Vec::new();
+    crate::pdfium_print::render_pdf_pages_stream(
+        &pdf_bytes,
+        dpi,
+        Some(PREVIEW_MAX_LONG_SIDE),
+        None,
+        |page| {
+            let img = image::DynamicImage::ImageRgba8(page.image);
+            let (data_url, format, thumb_data_url) = if use_jpeg {
+                let thumb = encode_thumbnail_jpeg_max(&img, SIDEBAR_THUMB_MAX_DIM).unwrap_or_default();
+                let mut jpeg_buf = std::io::Cursor::new(Vec::new());
+                img.write_to(&mut jpeg_buf, image::ImageFormat::Jpeg)
+                    .map_err(|e| format!("JPEG编码失败: {}", e))?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_buf.into_inner());
+                (format!("data:image/jpeg;base64,{}", b64), "jpeg".to_string(), thumb)
+            } else {
+                let png = encode_thumbnail_png(&img)
+                    .ok_or_else(|| format!("PNG编码失败 (第 {} 页)", page.index + 1))?;
+                (png, "png".to_string(), String::new())
             };
-            RenderedPage {
-                index: img.index,
+            results.push(RenderedPage {
+                index: page.index,
                 image_data_url: data_url,
-                width: img.width,
-                height: img.height,
-                render_dpi: img.render_dpi,
+                width: page.width,
+                height: page.height,
+                render_dpi: page.dpi,
                 format,
-            }
-        } else {
-            RenderedPage {
-                index: img.index,
-                image_data_url: img.image_data_url,
-                width: img.width,
-                height: img.height,
-                render_dpi: img.render_dpi,
-                format: "png".to_string(),
-            }
-        }
-    }).collect();
+                thumb_data_url,
+            });
+            Ok(())
+        },
+    )?;
 
     Ok(results)
-}
-
-fn convert_png_data_url_to_jpeg(data_url: &str) -> Result<(String, String), String> {
-    use base64::Engine;
-    if !data_url.starts_with("data:image/png;base64,") {
-        return Err("Not a PNG data URL".to_string());
-    }
-    let base64_data = data_url.strip_prefix("data:image/png;base64,").ok_or("Invalid data URL")?;
-    let png_data = base64::engine::general_purpose::STANDARD.decode(base64_data)
-        .map_err(|e| format!("Base64 decode failed: {}", e))?;
-    
-    let img = image::load_from_memory(&png_data)
-        .map_err(|e| format!("Image decode failed: {}", e))?;
-    let mut jpeg_buf = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut jpeg_buf, image::ImageFormat::Jpeg)
-        .map_err(|e| format!("JPEG encode failed: {}", e))?;
-    
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_buf.into_inner());
-    Ok((format!("data:image/jpeg;base64,{}", b64), "jpeg".to_string()))
 }
 
 pub(crate) fn check_winrt_pdf_available() -> bool {
@@ -767,6 +765,7 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                 path: Some(path_str.clone()),
                 orig_w: None,
                 orig_h: None,
+                thumb_url: String::new(),
             });
         } else if ext == "xml" {
             // Return XML as a single entry with ext="xml" — frontend will call parse_xml_invoice
@@ -779,6 +778,7 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                 path: Some(path_str.clone()),
                 orig_w: None,
                 orig_h: None,
+                thumb_url: String::new(),
             });
         } else {
             non_ofd_paths.push((path_str, name, ext, size));
@@ -806,6 +806,7 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                     path: Some(path_str.clone()),
                     orig_w: None,
                     orig_h: None,
+                    thumb_url: String::new(),
                 });
             }
 
@@ -820,7 +821,7 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
             };
 
             // Decode image and capture original dimensions
-            let (thumbnail_data_url, img_orig_w, img_orig_h) = match image::load_from_memory(&bytes) {
+            let (thumbnail_data_url, thumb_data_url, img_orig_w, img_orig_h) = match image::load_from_memory(&bytes) {
                 Ok(img) => {
                     // Apply EXIF orientation so thumbnail + reported dimensions are correct.
                     // Browsers auto-rotate <img> based on EXIF, so frontend preview looks right.
@@ -848,13 +849,14 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                     let data_url = encode_thumbnail_jpeg(&thumb_img)
                         .or_else(|| encode_thumbnail_png(&thumb_img))
                         .unwrap_or_else(|| encode_raw_base64(&bytes, ext));
+                    let thumb_url = encode_thumbnail_jpeg_max(&thumb_img, SIDEBAR_THUMB_MAX_DIM).unwrap_or_default();
 
-                    (data_url, ow, oh)
+                    (data_url, thumb_url, ow, oh)
                 }
                 Err(_) => {
                     // Image decode failed — fall back to raw base64
                     let data_url = encode_raw_base64(&bytes, ext);
-                    (data_url, 0, 0)
+                    (data_url.clone(), data_url, 0, 0)
                 }
             };
 
@@ -866,6 +868,7 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                 path: Some(path_str.clone()),
                 orig_w: if img_orig_w > 0 { Some(img_orig_w) } else { None },
                 orig_h: if img_orig_h > 0 { Some(img_orig_h) } else { None },
+                thumb_url: thumb_data_url,
             })
         })
         .collect();
@@ -874,6 +877,11 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
     Ok(results)
 }
 
+/// 侧栏列表小缩略图最大边长（px）
+const SIDEBAR_THUMB_MAX_DIM: u32 = 180;
+/// 预览图最长边像素上限（防止超大物理页面按 150DPI 渲染出超大图）
+const PREVIEW_MAX_LONG_SIDE: u32 = 2200;
+
 /// Encode an image as JPEG thumbnail, returns data URL on success.
 fn encode_thumbnail_jpeg(img: &image::DynamicImage) -> Option<String> {
     use base64::Engine;
@@ -881,6 +889,18 @@ fn encode_thumbnail_jpeg(img: &image::DynamicImage) -> Option<String> {
     img.write_to(&mut buf, image::ImageFormat::Jpeg).ok()?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
     Some(format!("data:image/jpeg;base64,{}", b64))
+}
+
+/// 按最长边上限缩放后编码 JPEG 缩略图
+fn encode_thumbnail_jpeg_max(img: &image::DynamicImage, max_dim: u32) -> Option<String> {
+    let longest = img.width().max(img.height());
+    if longest <= max_dim {
+        return encode_thumbnail_jpeg(img);
+    }
+    let scale = max_dim as f32 / longest as f32;
+    let nw = ((img.width() as f32 * scale).round() as u32).max(1);
+    let nh = ((img.height() as f32 * scale).round() as u32).max(1);
+    encode_thumbnail_jpeg(&img.resize_exact(nw, nh, image::imageops::FilterType::Triangle))
 }
 
 /// Encode an image as PNG thumbnail, returns data URL on success.
@@ -6326,62 +6346,54 @@ fn flatten_pdf_to_raster(
     dpi: u32,
     on_progress: Option<&ProgressFn>,
 ) -> Result<(), String> {
-    use base64::Engine;
-
     let pdf_bytes = std::fs::read(path).map_err(|e| format!("兼容模式：读取 PDF 失败: {}", e))?;
     let page_cb = on_progress.map(|f| move |cur: u32, total: u32| f("flatten", cur, total));
-    let pages = crate::pdfium_print::render_pdf_to_images(
-        &pdf_bytes,
-        dpi,
-        page_cb.as_ref().map(|c| c as &dyn Fn(u32, u32)),
-    )
-    .map_err(|e| format!("兼容模式：PDFium 渲染失败（需先下载 PDFium 组件）: {}", e))?;
-    if pages.is_empty() {
-        return Err("兼容模式：没有可栅格化的页面".to_string());
-    }
 
     let mut doc = lopdf::Document::with_version("1.4");
     doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
     let pages_id = doc.new_object_id();
     let mut kid_ids: Vec<lopdf::ObjectId> = Vec::new();
 
-    for page in &pages {
-        // render_pdf_to_images 返回白底 PNG dataURL，转 JPEG 嵌入（位图页无透明通道）
-        let b64 = page.image_data_url.split(',').nth(1).unwrap_or("");
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| format!("兼容模式：解码第 {} 页渲染结果失败: {}", page.index + 1, e))?;
-        let img = image::load_from_memory(&png)
-            .map_err(|e| format!("兼容模式：解析第 {} 页渲染结果失败: {}", page.index + 1, e))?;
-        // 页面尺寸按渲染 DPI 折算 pt，与原页面等大
-        let w_pt = page.width as f32 * 72.0 / dpi as f32;
-        let h_pt = page.height as f32 * 72.0 / dpi as f32;
+    crate::pdfium_print::render_pdf_pages_stream(
+        &pdf_bytes,
+        dpi,
+        None,
+        page_cb.as_ref().map(|c| c as &dyn Fn(u32, u32)),
+        |page| {
+            let w_pt = page.width as f32 * 72.0 / dpi as f32;
+            let h_pt = page.height as f32 * 72.0 / dpi as f32;
+            let jpeg_bytes = encode_image_to_jpeg_bytes(&image::DynamicImage::ImageRgba8(page.image))?;
+            let xobj_id = build_lopdf_jpeg_xobject(&mut doc, &jpeg_bytes, page.width, page.height);
+            let content = format!("q {:.4} 0 0 {:.4} 0 0 cm /Im0 Do Q", w_pt, h_pt);
+            let content_id = doc.add_object(lopdf::Object::Stream(
+                lopdf::Stream::new(lopdf::Dictionary::new(), content.into_bytes()).with_compression(true),
+            ));
 
-        let jpeg_bytes = encode_image_to_jpeg_bytes(&img)?;
-        let xobj_id = build_lopdf_jpeg_xobject(&mut doc, &jpeg_bytes, page.width, page.height);
-        let content = format!("q {:.4} 0 0 {:.4} 0 0 cm /Im0 Do Q", w_pt, h_pt);
-        let content_id = doc.add_object(lopdf::Object::Stream(
-            lopdf::Stream::new(lopdf::Dictionary::new(), content.into_bytes()).with_compression(true),
-        ));
+            let mut xobjects = lopdf::Dictionary::new();
+            xobjects.set("Im0", lopdf::Object::Reference(xobj_id));
+            let mut resources = lopdf::Dictionary::new();
+            resources.set("XObject", lopdf::Object::Dictionary(xobjects));
 
-        let mut xobjects = lopdf::Dictionary::new();
-        xobjects.set("Im0", lopdf::Object::Reference(xobj_id));
-        let mut resources = lopdf::Dictionary::new();
-        resources.set("XObject", lopdf::Object::Dictionary(xobjects));
+            let page_dict = lopdf::Dictionary::from_iter(vec![
+                ("Type", lopdf::Object::Name(b"Page".to_vec())),
+                ("Parent", lopdf::Object::Reference(pages_id)),
+                ("MediaBox", lopdf::Object::Array(vec![
+                    lopdf::Object::Real(0.0),
+                    lopdf::Object::Real(0.0),
+                    lopdf::Object::Real(w_pt),
+                    lopdf::Object::Real(h_pt),
+                ])),
+                ("Resources", lopdf::Object::Dictionary(resources)),
+                ("Contents", lopdf::Object::Reference(content_id)),
+            ]);
+            kid_ids.push(doc.add_object(lopdf::Object::Dictionary(page_dict)));
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("兼容模式：PDFium 渲染失败（需先下载 PDFium 组件）: {}", e))?;
 
-        let page_dict = lopdf::Dictionary::from_iter(vec![
-            ("Type", lopdf::Object::Name(b"Page".to_vec())),
-            ("Parent", lopdf::Object::Reference(pages_id)),
-            ("MediaBox", lopdf::Object::Array(vec![
-                lopdf::Object::Real(0.0),
-                lopdf::Object::Real(0.0),
-                lopdf::Object::Real(w_pt),
-                lopdf::Object::Real(h_pt),
-            ])),
-            ("Resources", lopdf::Object::Dictionary(resources)),
-            ("Contents", lopdf::Object::Reference(content_id)),
-        ]);
-        kid_ids.push(doc.add_object(lopdf::Object::Dictionary(page_dict)));
+    if kid_ids.is_empty() {
+        return Err("兼容模式：没有可栅格化的页面".to_string());
     }
 
     let pages_dict = lopdf::Dictionary::from_iter(vec![
@@ -6398,10 +6410,14 @@ fn flatten_pdf_to_raster(
     ]));
     doc.trailer.set("Root", lopdf::Object::Reference(catalog_id));
 
-    let mut buf = Vec::new();
-    doc.save_to(&mut buf).map_err(|e| format!("兼容模式：保存位图 PDF 失败: {}", e))?;
-    std::fs::write(path, &buf).map_err(|e| format!("兼容模式：写入文件失败: {}", e))?;
-    log::info!("兼容模式：已栅格化 {} 页 @ {}dpi，输出 {} bytes", pages.len(), dpi, buf.len());
+    let out_file = std::fs::File::create(path)
+        .map_err(|e| format!("兼容模式：写入文件失败: {}", e))?;
+    let mut writer = std::io::BufWriter::new(out_file);
+    doc.save_to(&mut writer)
+        .map_err(|e| format!("兼容模式：保存位图 PDF 失败: {}", e))?;
+    use std::io::Write;
+    writer.flush().map_err(|e| format!("兼容模式：写入文件失败: {}", e))?;
+    log::info!("兼容模式：已栅格化 {} 页 @ {}dpi", kid_ids.len(), dpi);
     Ok(())
 }
 

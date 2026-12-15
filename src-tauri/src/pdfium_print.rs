@@ -178,169 +178,12 @@ pub fn find_pdfium_dll() -> Option<std::path::PathBuf> {
     None
 }
 
-pub struct RenderedImage {
+pub struct RenderedPageBitmap {
     pub index: u32,
-    pub image_data_url: String,
     pub width: u32,
     pub height: u32,
-    pub render_dpi: u32,
-}
-
-/// 逐页渲染为白底 PNG dataURL。
-/// `on_page`: 每页渲染完成后的回调 (已完成页数, 总页数)，供调用方上报进度
-/// （兼容模式整页栅格化时 300dpi 渲染耗时明显，没有回调界面会静默数秒）。
-pub fn render_pdf_to_images(
-    pdf_bytes: &[u8],
-    dpi: u32,
-    on_page: Option<&dyn Fn(u32, u32)>,
-) -> Result<Vec<RenderedImage>, String> {
-    if crate::pdf_engine::SHUTTING_DOWN.load(Ordering::SeqCst) {
-        return Err("应用正在关闭".to_string());
-    }
-
-    let pdf_len = pdf_bytes.len();
-    if pdf_len > i32::MAX as usize {
-        return Err(format!("PDF 文件过大 ({} bytes)", pdf_len));
-    }
-
-    let (doc, page_count) = with_pdfium(|funcs| {
-        let doc = unsafe {
-            (funcs.load_mem_document)(
-                pdf_bytes.as_ptr() as *const c_void,
-                pdf_len as i32,
-                ptr::null(),
-            )
-        };
-        if doc.is_null() {
-            let err = unsafe { (funcs.get_last_error)() };
-            return Err(format!("PDFium 无法加载 PDF 文档 (错误: {})", pdfium_err_desc(err)));
-        }
-        let pc = unsafe { (funcs.get_page_count)(doc) };
-        if pc <= 0 {
-            let err = unsafe { (funcs.get_last_error)() };
-            unsafe { (funcs.close_document)(doc) };
-            return Err(format!("PDF 文档没有页面 (错误: {})", pdfium_err_desc(err)));
-        }
-        log::info!("PDFium render: loaded PDF, {} pages, {} bytes", pc, pdf_len);
-        Ok((doc, pc))
-    })?;
-
-    let mut results = Vec::new();
-
-    for page_idx in 0..page_count {
-        if crate::pdf_engine::SHUTTING_DOWN.load(Ordering::SeqCst) {
-            with_pdfium(|funcs| { unsafe { (funcs.close_document)(doc); } Ok(()) })?;
-            return Err("应用正在关闭".to_string());
-        }
-
-        let rendered = with_pdfium(|funcs| {
-            let page = unsafe { (funcs.load_page)(doc, page_idx) };
-            if page.is_null() {
-                let err = unsafe { (funcs.get_last_error)() };
-                return Err(format!("无法加载第 {} 页 (错误: {})", page_idx + 1, pdfium_err_desc(err)));
-            }
-
-            let page_w = unsafe { (funcs.get_page_width_f)(page) };
-            let page_h = unsafe { (funcs.get_page_height_f)(page) };
-            if page_w <= 0.0 || page_h <= 0.0 {
-                unsafe { (funcs.close_page)(page) };
-                return Err(format!("第 {} 页尺寸无效 ({:.1}x{:.1})", page_idx + 1, page_w, page_h));
-            }
-
-            let scale = dpi as f32 / 72.0;
-            let bmp_w = (page_w * scale).round() as i32;
-            let bmp_h = (page_h * scale).round() as i32;
-            if bmp_w <= 0 || bmp_h <= 0 {
-                unsafe { (funcs.close_page)(page) };
-                return Err(format!("第 {} 页渲染尺寸无效 ({}x{})", page_idx + 1, bmp_w, bmp_h));
-            }
-
-            let bitmap = unsafe { (funcs.bitmap_create)(bmp_w, bmp_h, 0) };
-            if bitmap.is_null() {
-                unsafe { (funcs.close_page)(page) };
-                return Err(format!("创建位图失败 (第 {} 页, {}x{})", page_idx + 1, bmp_w, bmp_h));
-            }
-
-            unsafe { (funcs.bitmap_fill_rect)(bitmap, 0, 0, bmp_w, bmp_h, 0xFFFFFFFF) };
-
-            unsafe {
-                (funcs.render_page_bitmap)(
-                    bitmap, page,
-                    0, 0, bmp_w, bmp_h,
-                    0,
-                    FPDF_ANNOT,
-                );
-            }
-
-            let stride = unsafe { (funcs.bitmap_get_stride)(bitmap) };
-            let buffer = unsafe { (funcs.bitmap_get_buffer)(bitmap) };
-
-            let mut png_data = Vec::new();
-            if !buffer.is_null() && stride > 0 {
-                let row_len = (bmp_w as usize * 4).min(stride as usize);
-                let img = unsafe {
-                    let mut rgba = Vec::with_capacity(bmp_w as usize * bmp_h as usize * 4);
-                    for y in 0..bmp_h {
-                        let row_start = buffer.add(y as usize * stride as usize);
-                        let row = std::slice::from_raw_parts(row_start as *const u8, row_len);
-                        for x in 0..bmp_w as usize {
-                            let b = row[x * 4];
-                            let g = row[x * 4 + 1];
-                            let r = row[x * 4 + 2];
-                            rgba.push(r);
-                            rgba.push(g);
-                            rgba.push(b);
-                            rgba.push(255);
-                        }
-                    }
-                    image::RgbaImage::from_raw(bmp_w as u32, bmp_h as u32, rgba)
-                        .unwrap_or_else(|| image::RgbaImage::new(bmp_w as u32, bmp_h as u32))
-                };
-
-                let mut cursor = std::io::Cursor::new(&mut png_data);
-                if img.write_to(&mut cursor, image::ImageFormat::Png).is_err() {
-                    unsafe { (funcs.bitmap_destroy)(bitmap) };
-                    unsafe { (funcs.close_page)(page) };
-                    return Err(format!("PNG 编码失败 (第 {} 页)", page_idx + 1));
-                }
-            }
-
-            unsafe { (funcs.bitmap_destroy)(bitmap) };
-            unsafe { (funcs.close_page)(page) };
-
-            use base64::Engine;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&png_data);
-            let data_url = format!("data:image/png;base64,{}", b64);
-
-            log::info!("PDFium rendered page {} ({}x{}) @ {}dpi", page_idx + 1, bmp_w, bmp_h, dpi);
-
-            Ok(RenderedImage {
-                index: page_idx as u32,
-                image_data_url: data_url,
-                width: bmp_w as u32,
-                height: bmp_h as u32,
-                render_dpi: dpi,
-            })
-        });
-
-        match rendered {
-            Ok(img) => {
-                results.push(img);
-                if let Some(cb) = on_page {
-                    cb(page_idx as u32 + 1, page_count as u32);
-                }
-            }
-            Err(e) => {
-                log::warn!("PDFium render page {} failed: {}", page_idx + 1, e);
-                let _ = with_pdfium(|funcs| { unsafe { (funcs.close_document)(doc); } Ok(()) });
-                return Err(e);
-            }
-        }
-    }
-
-    with_pdfium(|funcs| { unsafe { (funcs.close_document)(doc); } Ok(()) })?;
-
-    Ok(results)
+    pub dpi: u32,
+    pub image: image::RgbaImage,
 }
 
 fn render_page_rgba(
@@ -385,6 +228,98 @@ fn render_page_rgba(
         Ok(image::RgbaImage::from_raw(bmp_w as u32, bmp_h as u32, rgba)
             .unwrap_or_else(|| image::RgbaImage::new(bmp_w as u32, bmp_h as u32)))
     }
+}
+
+/// 流式逐页渲染 PDF 为 RGBA 位图（不回传 PNG/base64），供预览、光栅回退与兼容模式共用。
+/// `max_long_side`: 页面像素长边上限（预览用，打印/兼容模式传 None）。
+pub fn render_pdf_pages_stream<F>(
+    pdf_bytes: &[u8],
+    dpi: u32,
+    max_long_side: Option<u32>,
+    on_page: Option<&dyn Fn(u32, u32)>,
+    mut on_image: F,
+) -> Result<(), String>
+where
+    F: FnMut(RenderedPageBitmap) -> Result<(), String>,
+{
+    if crate::pdf_engine::SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return Err("应用正在关闭".to_string());
+    }
+    let pdf_len = pdf_bytes.len();
+    if pdf_len > i32::MAX as usize {
+        return Err(format!("PDF 文件过大 ({} bytes)", pdf_len));
+    }
+    let (doc, page_count) = with_pdfium(|funcs| {
+        let doc = unsafe {
+            (funcs.load_mem_document)(pdf_bytes.as_ptr() as *const c_void, pdf_len as i32, ptr::null())
+        };
+        if doc.is_null() {
+            let err = unsafe { (funcs.get_last_error)() };
+            return Err(format!("PDFium 无法加载 PDF 文档 (错误: {})", pdfium_err_desc(err)));
+        }
+        let pc = unsafe { (funcs.get_page_count)(doc) };
+        if pc <= 0 {
+            let err = unsafe { (funcs.get_last_error)() };
+            unsafe { (funcs.close_document)(doc) };
+            return Err(format!("PDF 文档没有页面 (错误: {})", pdfium_err_desc(err)));
+        }
+        Ok((doc, pc))
+    })?;
+
+    let result = (|| -> Result<(), String> {
+        for page_idx in 0..page_count {
+            if crate::pdf_engine::SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Err("应用正在关闭，渲染已中止".to_string());
+            }
+            let (img, bw, bh, pw) = with_pdfium(|funcs| {
+                let (page_w, page_h) = unsafe {
+                    let page = (funcs.load_page)(doc, page_idx);
+                    if page.is_null() {
+                        let err = (funcs.get_last_error)();
+                        return Err(format!("无法加载第 {} 页 (错误: {})", page_idx + 1, pdfium_err_desc(err)));
+                    }
+                    let w = (funcs.get_page_width_f)(page);
+                    let h = (funcs.get_page_height_f)(page);
+                    (funcs.close_page)(page);
+                    (w, h)
+                };
+                if page_w <= 0.0 || page_h <= 0.0 {
+                    return Err(format!("第 {} 页尺寸无效 ({:.1}x{:.1})", page_idx + 1, page_w, page_h));
+                }
+                let scale = dpi as f32 / 72.0;
+                let mut bmp_w = (page_w * scale).round() as i32;
+                let mut bmp_h = (page_h * scale).round() as i32;
+                if let Some(max_side) = max_long_side {
+                    let longest = bmp_w.max(bmp_h);
+                    if longest > max_side as i32 {
+                        let s = max_side as f32 / longest as f32;
+                        bmp_w = ((bmp_w as f32 * s).round() as i32).max(1);
+                        bmp_h = ((bmp_h as f32 * s).round() as i32).max(1);
+                    }
+                }
+                if bmp_w <= 0 || bmp_h <= 0 {
+                    return Err(format!("第 {} 页渲染尺寸无效 ({}x{})", page_idx + 1, bmp_w, bmp_h));
+                }
+                let img = render_page_rgba(funcs, doc, page_idx, bmp_w, bmp_h)?;
+                Ok((img, bmp_w, bmp_h, page_w))
+            })?;
+            let eff_dpi = ((bw as f32) * 72.0 / pw).round().max(1.0) as u32;
+            on_image(RenderedPageBitmap {
+                index: page_idx as u32,
+                width: bw as u32,
+                height: bh as u32,
+                dpi: eff_dpi,
+                image: img,
+            })?;
+            if let Some(cb) = on_page {
+                cb(page_idx as u32 + 1, page_count as u32);
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = with_pdfium(|funcs| { unsafe { (funcs.close_document)(doc); } Ok(()) });
+    result
 }
 
 /// 渲染 PDF 指定页为 RGBA 位图（光栅回退等场景使用）。

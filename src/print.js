@@ -161,7 +161,8 @@ function buildLayoutRequest(files, settings, pageRange, opts) {
       // PDF pages have _pdfPath; OFD pages have type='ofd' even with _filePath
       if (fileObj._pdfPath) {
         spec.sourceType = 'pdf-page';
-        spec.dataUrl = fileObj.previewUrl || '';
+        // 直通/光栅回退都按 pdfPath 读取原件，预览 dataUrl 不再随请求传输
+        spec.dataUrl = '';
         spec.filePath = null;
       } else if (fileObj.type === 'ofd') {
         spec.sourceType = 'ofd-page';

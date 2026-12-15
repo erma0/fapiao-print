@@ -122,6 +122,7 @@ function createFileObj(opts) {
     type: opts.type || '',
     checked: true,
     previewUrl: opts.previewUrl || '',
+    thumbUrl: opts.thumbUrl || '',
     copies: 1,
     rotation: 0,
     note: '',
@@ -564,6 +565,23 @@ function downsampleForOcr(dataUrl, maxDim) {
       img.src = dataUrl;
     } catch(e) { resolve(dataUrl); }
   });
+}
+
+function makeThumbDataUrl(img, maxDim) {
+  try {
+    var iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
+    if (!iw || !ih) return '';
+    var longest = Math.max(iw, ih);
+    var scale = Math.min(1, (maxDim || 180) / longest);
+    var cw = Math.max(1, Math.round(iw * scale));
+    var ch = Math.max(1, Math.round(ih * scale));
+    var canvas = document.createElement('canvas');
+    canvas.width = cw; canvas.height = ch;
+    var ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cw, ch);
+    ctx.drawImage(img, 0, 0, cw, ch);
+    return canvas.toDataURL('image/jpeg', 0.82);
+  } catch (e) { return ''; }
 }
 
 function ocrMaxDim() {
@@ -1724,6 +1742,7 @@ function buildPdfResults(pages, id, name, size, filePath) {
       id: id + '_p' + (p + 1),
       name: pages.length > 1 ? name.replace(/\.pdf$/i, '') + '_第' + (p + 1) + '页.pdf' : name,
       size: size, type: 'pdf', previewUrl: pg.imageDataUrl,
+      thumbUrl: pg.thumbDataUrl || '',
       ow: pg.width || 0, oh: pg.height || 0,
       renderDpi: pg.renderDpi || PDF_RENDER_DPI,
       pdfPath: filePath, pdfPageIdx: p
@@ -1834,7 +1853,7 @@ function loadFileFromDataUrlFast(fd) {
         var info = payload.info || {};
         var fileObj = createFileObj({
           id: id, name: name, size: size, type: 'ofd',
-          previewUrl: payload.pngUrl, img: payload.img,
+          previewUrl: payload.pngUrl, thumbUrl: makeThumbDataUrl(payload.img, 180), img: payload.img,
           filePath: filePath || '',  // needed for batch rename
           // Structured data from OFD XML — skip OCR
           amountTax: info.amountTax || 0,
@@ -1869,7 +1888,7 @@ function loadFileFromDataUrlFast(fd) {
             img.onload = function() {
               var fileObj = createFileObj({
                 id: id, name: fd0.name, size: fd0.size, type: fd0.ext,
-                previewUrl: fd0.dataUrl, img: img,
+                previewUrl: fd0.dataUrl, thumbUrl: makeThumbDataUrl(img, 180), img: img,
                 ow: fd0.origW || 0, oh: fd0.origH || 0
               });
               resolve(fileObj);
@@ -1929,7 +1948,7 @@ function loadFileFromDataUrlFast(fd) {
       img.onload = function() {
         var result = createFileObj({
           id: id, name: name, size: size, type: ext,
-          previewUrl: dataUrl, img: img, filePath: filePath || '',
+          previewUrl: dataUrl, thumbUrl: fd.thumbUrl || '', img: img, filePath: filePath || '',
           // When Rust provides original dimensions (thumbnail mode), use them
           // instead of the thumbnail's naturalWidth/naturalHeight.
           // This ensures correct layout rotation and PDF sizing.
@@ -2551,7 +2570,7 @@ function renderFileList() {
       var gsize = '<span class="card-size" title="文件大小">' + fmtSize(f.size) + '</span>';
       var gsellerInner = sellerRowHtml(f, false);
       var gseller = gsellerInner ? '<div class="card-seller"' + (f.sellerName ? ' title="' + escHtml(f.sellerName) + '"' : '') + '>' + gsellerInner + '</div>' : '';
-      var gthumb = f._loading ? '' : (f.previewUrl ? '<img src="' + escHtml(f.previewUrl) + '">' : (f._xmlInvoice ? '<div class="xml-placeholder"><span class="xml-icon">XML</span>' + (f.invoiceNo ? '<span class="xml-no">' + escHtml(f.invoiceNo.slice(-4)) + '</span>' : '') + '</div>' : '\uD83D\uDCC4'));
+      var gthumb = f._loading ? '' : (f.previewUrl ? '<img src="' + escHtml(f.thumbUrl || f.previewUrl) + '">' : (f._xmlInvoice ? '<div class="xml-placeholder"><span class="xml-icon">XML</span>' + (f.invoiceNo ? '<span class="xml-no">' + escHtml(f.invoiceNo.slice(-4)) + '</span>' : '') + '</div>' : '\uD83D\uDCC4'));
       var gtype = f.type === 'jpeg' ? 'jpg' : escHtml(f.type);
       var gacts = '';
       if (!f._loading) {
@@ -2593,8 +2612,8 @@ function renderFileList() {
     var sellerInner = sellerRowHtml(f, true);
     var sellerRow = sellerInner ? '<div class="file-seller"' + (f.sellerName ? ' title="' + escHtml(f.sellerName) + '"' : '') + '>' + sellerInner + '</div>' : '';
     // XSS FIX: escHtml(f.name) in both title and display text
-    // XSS FIX: escHtml(f.previewUrl) in img src, escHtml(f.type) in type-badge
-    var safePreviewUrl = escHtml(f.previewUrl || '');
+    // XSS FIX: escHtml(f.thumbUrl || f.previewUrl) in img src, escHtml(f.type) in type-badge
+    var safePreviewUrl = escHtml(f.thumbUrl || f.previewUrl || '');
     var typeBadgeText = f.type === 'jpeg' ? 'jpg' : escHtml(f.type);
     var thumbContent = f._loading ? '' : (f.previewUrl ? '<img src="' + safePreviewUrl + '">' : (f._xmlInvoice ? '<div class="xml-placeholder"><span class="xml-icon">XML</span>' + (f.invoiceNo ? '<span class="xml-no">' + escHtml(f.invoiceNo.slice(-4)) + '</span>' : '') + '</div>' : '\uD83D\uDCC4'));
     var ocrBtnHtml = hasOcr && canOcrFile(f)
@@ -4705,7 +4724,17 @@ function saveSettings() {
   if (_restoringSettings || _restoringFileList) { _restoreSavePending = true; return; }
   try { localStorage.setItem('ticketchan-settings', JSON.stringify(collectSettings())); } catch(e) {}
 }
+var _previewRafId = 0;
+// 滑块拖动等高频事件合帧到下一帧再重绘预览
+function schedulePreview() {
+  if (_previewRafId) return;
+  _previewRafId = requestAnimationFrame(function() {
+    _previewRafId = 0;
+    updatePreview();
+  });
+}
 function updatePreview() {
+  if (_previewRafId) { cancelAnimationFrame(_previewRafId); _previewRafId = 0; }
   if (_saveTimer) clearTimeout(_saveTimer);
   _saveTimer = setTimeout(saveSettings, 500);
   var files = getActiveFiles();
@@ -5861,7 +5890,10 @@ renderQuickLayoutList();
 // Show main window after DOM is ready (window starts hidden via visible:false)
 // =====================================================
 (function() {
+  var _shown = false;
   function showApp() {
+    if (_shown) return;
+    _shown = true;
     syncAutoUpdateCheckUI();
     if (isTauri && invoke) {
       // 上次更新若只替换到一半（例如文件被占用），启动时补偿完成并自动重启

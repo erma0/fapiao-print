@@ -135,6 +135,7 @@ fn open_ofd_images(ofd_path: String) -> Result<Vec<FileData>, String> {
             path: None,
             orig_w: Some(img.width),
             orig_h: Some(img.height),
+            thumb_url: String::new(),
         });
     }
     Ok(results)
