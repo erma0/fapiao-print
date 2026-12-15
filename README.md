@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows-blue.svg)]()
 [![Tauri 2.x](https://img.shields.io/badge/Tauri-2.x-orange.svg)]()
-[![Version](https://img.shields.io/badge/Version-2.7.3--beta.1-blue.svg)]()
+[![Version](https://img.shields.io/badge/Version-2.7.3--beta.3-blue.svg)]()
 
 轻量桌面应用，专为批量打印电子发票设计。支持 PDF、OFD、图片等多格式导入，智能排版，一键打印或导出。
 
@@ -171,7 +171,7 @@ OFD（开放版式文档）是国家标准电子发票格式。本工具提供�
 | 前端 | 原生 HTML/CSS/JS | 模块化（app / ocr / layout / print），零依赖框架 |
 | 后端 | Tauri 2.x (Rust) | 轻量桌面框架，Rust 条件编译管理功能开关 |
 | PDF 渲染 | WinRT + PDFium 双引擎 | WinRT 原生渲染优先，自动 fallback PDFium（Chromium 内核） |
-| PDF 生成 | printpdf 0.9 + lopdf 0.39 | JPEG 直通零质量损失、PDF 页面 Form XObject 全布局直通 |
+| PDF 生成 | lopdf 0.39（单一管道） | PDF 页 Form XObject 矢量直通；图片 JPEG 直通零重编码、多份/多页复用 XObject；直通失败统一 300 DPI 光栅回退 |
 | OFD/XML 解析 | Rust 独立 crate (`invoice-engine/`) | 矢量 SVG 渲染 + 发票 XML / 数电票字段直提 + 印章偏移叠加 + 文字排版兼容 |
 | OCR | ocr-rs 2.4 (PP-OCRv6 + MNN) | 文本优先 + 坐标回退，对比度增强，Lanczos3 锐化（OCR 版可选） |
 | 图像处理 | image 0.25 (Rust) | JPG / PNG / BMP 解码，kamadak-exif 方向自动修正 |
