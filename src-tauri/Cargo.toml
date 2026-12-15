@@ -58,6 +58,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Printing",
     "Win32_Storage_Xps",
     "Data_Pdf",
+    "Graphics_Imaging",
     "Storage",
     "Storage_Streams",
     "Foundation",

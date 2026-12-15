@@ -413,6 +413,16 @@ pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Resu
 
         // Set up render options
         let options = PdfPageRenderOptions::new().map_err(|e| format!("创建渲染选项失败: {}", e))?;
+        // 预览 JPEG 直接由 WinRT 编码，省去 PNG 编码→解码→再编码 JPEG 的反复转码
+        let mut rendered_jpeg = false;
+        if use_jpeg {
+            match windows::Graphics::Imaging::BitmapEncoder::JpegEncoderId()
+                .and_then(|id| options.SetBitmapEncoderId(id))
+            {
+                Ok(()) => rendered_jpeg = true,
+                Err(e) => log::warn!("WinRT JPEG 编码器不可用，回退 PNG 转码: {}", e),
+            }
+        }
         options.SetDestinationWidth(dest_w).map_err(|e| format!("设置宽度失败: {}", e))?;
         options.SetDestinationHeight(dest_h).map_err(|e| format!("设置高度失败: {}", e))?;
 
@@ -452,7 +462,14 @@ pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Resu
         drop(page);
 
         // Encode to JPEG if requested
-        let (data_url, format, thumb_data_url) = if use_jpeg {
+        let (data_url, format, thumb_data_url) = if use_jpeg && rendered_jpeg {
+            let thumb_data_url = image::load_from_memory(&png_data)
+                .ok()
+                .and_then(|img| encode_thumbnail_jpeg_max(&img, SIDEBAR_THUMB_MAX_DIM))
+                .unwrap_or_default();
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&png_data);
+            (format!("data:image/jpeg;base64,{}", b64), "jpeg".to_string(), thumb_data_url)
+        } else if use_jpeg {
             let img = image::load_from_memory(&png_data)
                 .map_err(|e| format!("解码PNG失败: {}", e))?;
             let thumb_data_url = encode_thumbnail_jpeg_max(&img, SIDEBAR_THUMB_MAX_DIM).unwrap_or_default();
