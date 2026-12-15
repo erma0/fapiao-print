@@ -727,11 +727,14 @@ async fn trim_images_batch(data_urls: Vec<String>, pad: Option<u32>) -> Result<V
             .map(|data_url| {
                 let img = pdf_engine::decode_base64_image(data_url).ok()?;
                 let (trimmed, trim_box) = pdf_engine::trim_white_edges(&img, pdf_engine::WHITE_THRESHOLD, pad);
+                // 仅用于界面预览（打印走裁剪框对原图/矢量重裁），JPEG 体积与编码耗时远低于 PNG
+                let rgb = image::DynamicImage::ImageRgb8(trimmed.to_rgb8());
                 let mut buf = Cursor::new(Vec::new());
-                trimmed.write_to(&mut buf, image::ImageFormat::Png).ok()?;
+                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 92);
+                rgb.write_with_encoder(encoder).ok()?;
                 let b64 = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
                 Some(TrimImageResult {
-                    data_url: format!("data:image/png;base64,{}", b64),
+                    data_url: format!("data:image/jpeg;base64,{}", b64),
                     trim_box,
                 })
             })
