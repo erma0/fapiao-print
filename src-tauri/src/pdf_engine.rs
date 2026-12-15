@@ -46,19 +46,23 @@ impl Drop for ComGuard {
     }
 }
 
+/// WinRT StorageFile 只认 Windows 原生反斜杠路径。
+#[cfg(target_os = "windows")]
+fn winrt_path_hstring(pdf_path: &str) -> windows::core::HSTRING {
+    windows::core::HSTRING::from(pdf_path.replace('/', "\\").as_str())
+}
+
 /// 在单次 COM 初始化/文档加载内执行 WinRT PDF 操作（调用方保证同一线程）。
 #[cfg(target_os = "windows")]
 fn with_winrt_pdf_doc<T, F>(pdf_path: &str, f: F) -> Result<T, String>
 where
     F: FnOnce(&windows::Data::Pdf::PdfDocument, u32) -> Result<T, String>,
 {
-    use windows::core::HSTRING;
     use windows::Data::Pdf::PdfDocument;
     use windows::Storage::StorageFile;
 
     let _com = ComGuard::init();
-    let path_fixed = pdf_path.replace('/', "\\");
-    let path_h = HSTRING::from(path_fixed.as_str());
+    let path_h = winrt_path_hstring(pdf_path);
     let file = StorageFile::GetFileFromPathAsync(&path_h)
         .map_err(|e| format!("创建异步操作失败: {}", e))?
         .get()
@@ -205,7 +209,7 @@ enum ImageSource {
     Decoded(image::DynamicImage),
     /// JPEG passthrough: raw JPEG bytes with known dimensions and color space.
     /// Preserved from read step to avoid re-reading from disk.
-    /// At PDF generation time, always decoded → raw pixels → FlateDecode (lossless).
+    /// At PDF generation time: 0° 且无裁剪时直接嵌入原 JPEG 字节；否则解码后按裁剪/旋转结果重编码。
     #[allow(dead_code)]
     JpegPassthrough {
         raw_bytes: Vec<u8>,
@@ -359,7 +363,6 @@ pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Resu
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return Err("应用正在关闭".to_string());
     }
-    use windows::core::HSTRING;
     use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
     use windows::Storage::StorageFile;
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
@@ -367,7 +370,7 @@ pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Resu
 
     let _com = ComGuard::init();
 
-    let path_h = HSTRING::from(pdf_path);
+    let path_h = winrt_path_hstring(pdf_path);
 
     // Load file and document
     let file = StorageFile::GetFileFromPathAsync(&path_h)
@@ -634,7 +637,6 @@ pub(crate) fn ocr_pdf_page(pdf_path: &str, page_index: u32, dpi: Option<u32>, oc
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return Err("应用正在关闭".to_string());
     }
-    use windows::core::HSTRING;
     use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
     use windows::Storage::StorageFile;
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
@@ -644,7 +646,7 @@ pub(crate) fn ocr_pdf_page(pdf_path: &str, page_index: u32, dpi: Option<u32>, oc
     // OCR 目标像素本身已封顶（≤2800），1200 DPI 只约束极小页面被放大到夸张尺寸，
     // 不会压缩 A4 在标准(1920)/精确(2800)档拿到的目标像素。调用方传了 dpi 才按小的来。
     let max_dpi = dpi.unwrap_or(1200);
-    let path_h = HSTRING::from(pdf_path);
+    let path_h = winrt_path_hstring(pdf_path);
 
     let file = StorageFile::GetFileFromPathAsync(&path_h)
         .map_err(|e| format!("创建异步操作失败: {}", e))?
@@ -3369,10 +3371,8 @@ pub struct FileSpec {
     pub ow: u32,
     pub oh: u32,
     pub rotation: i32,
-    /// Source type hint from frontend — affects compression strategy
-    /// "image" = photo/scanned image file → JPEG compression is fine
-    /// "pdf-page" = rendered PDF page → FlateDecode (lossless) is better for text
-    /// "ofd-page" = OFD extracted image → usually text-like → FlateDecode
+    /// Source type hint from frontend: "image" / "pdf-page" / "ofd-page".
+    /// "pdf-page" 走矢量 Form XObject 直通；其余按图片编码为 JPEG（q90）。
     #[serde(default)]
     pub source_type: Option<String>,
     /// Original PDF file path (for PDF passthrough optimization).
@@ -4200,7 +4200,7 @@ fn apply_color_mode(img: image::DynamicImage, mode: &str) -> image::DynamicImage
 /// operations are needed (no trim, no color mode change, no EXIF rotation),
 /// the raw JPEG bytes are preserved in ImageSource::JpegPassthrough.
 /// This avoids re-reading the file from disk at PDF generation time.
-/// At PDF generation, ALL images are decoded → raw pixels → FlateDecode (lossless).
+/// PDF 页不在此解码（走 pdf_path 直通/回退）；其余图片在生成时按需直通原 JPEG 或重编码 JPEG。
 fn decode_images(
     files: &[FileSpec],
     settings: &RenderSettings,
@@ -5463,18 +5463,20 @@ fn image_to_lopdf_xobject(
     }
 }
 
-/// Encode a DynamicImage to JPEG bytes with high quality (90) for print output.
-/// Uses JpegEncoder directly for explicit quality control (default write_to uses 75).
-/// For images with alpha (RGBA/La): composites onto white background then strips alpha,
-/// since JPEG doesn't support transparency. This prevents transparent areas from becoming black.
-#[allow(dead_code)]
-fn encode_image_to_jpeg_bytes(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
+/// 编码为 JPEG 字节（打印输出默认质量 90）。
+/// RGBA/La 先白底合成去透明（JPEG 不支持 alpha，透明区不能变黑）；
+/// 16 位 / 浮点等 JPEG 不支持的高精度格式先统一归一为 8 位。
+pub(crate) fn encode_image_to_jpeg_bytes(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
+    encode_jpeg_with_quality(img, 90)
+}
+
+/// 按指定质量编码 JPEG（预览等对体积敏感的场景用较低质量）。
+pub(crate) fn encode_jpeg_with_quality(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
     use image::codecs::jpeg::JpegEncoder;
 
-    // JPEG doesn't support alpha channels.
-    // For RGBA images: composite onto white background (transparent → white, not black).
+    let normalized = normalize_for_jpeg(img.clone());
     let rgb_buf;
-    let target: &image::DynamicImage = match img {
+    let target: &image::DynamicImage = match &normalized {
         image::DynamicImage::ImageRgba8(buf) => {
             let w = buf.width();
             let h = buf.height();
@@ -5488,7 +5490,6 @@ fn encode_image_to_jpeg_bytes(img: &image::DynamicImage) -> Result<Vec<u8>, Stri
                     } else if a == 0 {
                         rgb.put_pixel(x, y, image::Rgb([255, 255, 255])); // white background
                     } else {
-                        // Alpha blend with white background
                         let r = ((px[0] as u32 * a + 255 * (255 - a)) / 255) as u8;
                         let g = ((px[1] as u32 * a + 255 * (255 - a)) / 255) as u8;
                         let b = ((px[2] as u32 * a + 255 * (255 - a)) / 255) as u8;
@@ -5515,55 +5516,14 @@ fn encode_image_to_jpeg_bytes(img: &image::DynamicImage) -> Result<Vec<u8>, Stri
             rgb_buf = image::DynamicImage::from(luma);
             &rgb_buf
         }
-        _ => img,
+        _ => &normalized,
     };
 
-    let mut buf = std::io::Cursor::new(Vec::new());
-    let encoder = JpegEncoder::new_with_quality(&mut buf, 90);
+    let mut buf = Vec::new();
+    let encoder = JpegEncoder::new_with_quality(&mut buf, quality);
     target.write_with_encoder(encoder)
         .map_err(|e| format!("JPEG编码失败: {}", e))?;
-    Ok(buf.into_inner())
-}
-
-/// Encode a DynamicImage to raw RGB pixel bytes (for PNG encoding via lopdf FlateDecode).
-/// Strips alpha channel if present (composites onto white background).
-/// Returns (raw_pixels, num_components).
-#[allow(dead_code)]
-fn image_to_raw_rgb(img: &image::DynamicImage) -> (Vec<u8>, u8) {
-    match img {
-        image::DynamicImage::ImageRgba8(buf) => {
-            let w = buf.width() as usize;
-            let h = buf.height() as usize;
-            let mut rgb = Vec::with_capacity(w * h * 3);
-            for y in 0..h {
-                for x in 0..w {
-                    let px = buf.get_pixel(x as u32, y as u32);
-                    let a = px[3] as u32;
-                    if a == 255 {
-                        rgb.extend_from_slice(&[px[0], px[1], px[2]]);
-                    } else if a == 0 {
-                        rgb.extend_from_slice(&[255, 255, 255]);
-                    } else {
-                        let r = ((px[0] as u32 * a + 255 * (255 - a)) / 255) as u8;
-                        let g = ((px[1] as u32 * a + 255 * (255 - a)) / 255) as u8;
-                        let b = ((px[2] as u32 * a + 255 * (255 - a)) / 255) as u8;
-                        rgb.extend_from_slice(&[r, g, b]);
-                    }
-                }
-            }
-            (rgb, 3)
-        }
-        image::DynamicImage::ImageRgb8(buf) => {
-            (buf.as_raw().to_vec(), 3)
-        }
-        image::DynamicImage::ImageLuma8(buf) => {
-            (buf.as_raw().to_vec(), 1)
-        }
-        other => {
-            let rgb = other.to_rgb8();
-            (rgb.as_raw().to_vec(), 3)
-        }
-    }
+    Ok(buf)
 }
 
 /// Build a lopdf Image XObject from JPEG bytes using DCTDecode.

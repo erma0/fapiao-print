@@ -724,7 +724,6 @@ struct TrimImageResult {
 async fn trim_images_batch(data_urls: Vec<String>, pad: Option<u32>) -> Result<Vec<Option<TrimImageResult>>, String> {
     use base64::Engine;
     use rayon::prelude::*;
-    use std::io::Cursor;
 
     tauri::async_runtime::spawn_blocking(move || {
         let pad = pad.unwrap_or(pdf_engine::TRIM_PAD_DEFAULT).min(pdf_engine::TRIM_PAD_MAX);
@@ -733,12 +732,10 @@ async fn trim_images_batch(data_urls: Vec<String>, pad: Option<u32>) -> Result<V
             .map(|data_url| {
                 let img = pdf_engine::decode_base64_image(data_url).ok()?;
                 let (trimmed, trim_box) = pdf_engine::trim_white_edges(&img, pdf_engine::WHITE_THRESHOLD, pad);
-                // 仅用于界面预览（打印走裁剪框对原图/矢量重裁），JPEG 体积与编码耗时远低于 PNG
-                let rgb = image::DynamicImage::ImageRgb8(trimmed.to_rgb8());
-                let mut buf = Cursor::new(Vec::new());
-                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 92);
-                rgb.write_with_encoder(encoder).ok()?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
+                // 仅用于界面预览（打印走裁剪框对原图/矢量重裁），JPEG 体积与编码耗时远低于 PNG；
+                // 统一走 JPEG 编码辅助（RGBA 白底合成，避免透明 PNG 预览变黑）
+                let jpeg = pdf_engine::encode_jpeg_with_quality(&trimmed, 92).ok()?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
                 Some(TrimImageResult {
                     data_url: format!("data:image/jpeg;base64,{}", b64),
                     trim_box,

@@ -1872,7 +1872,7 @@ function loadFileFromDataUrlFast(fd) {
           // OFD page dimensions for layout
           ow: payload.img.naturalWidth,
           oh: payload.img.naturalHeight,
-          // Mark as OFD source for PDF generation (FlateDecode)
+          // Mark as OFD source for PDF generation
           _ofdPage: true
         });
         resolve(fileObj);
