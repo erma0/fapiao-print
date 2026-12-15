@@ -739,6 +739,34 @@ async function run() {
   });
   equal(migrateFallback, true, 'printMode 迁移写入失败时保留旧键');
 
+  // 请求瘦身与列表小缩略图：_specKeys 不下发，pdf-page 预览 dataUrl 不下发，列表优先用 thumbUrl
+  const slim = await evaluate(() => {
+    var f = createFileObj({
+      name: 'a.pdf', type: 'pdf', previewUrl: 'data:image/jpeg;base64,PREVIEW_BIG',
+      thumbUrl: 'data:image/jpeg;base64,THUMB_SMALL', ow: 1240, oh: 826
+    });
+    f._pdfPath = 'C:/tmp/a.pdf';
+    f._pdfPageIdx = 0;
+    f.checked = true;
+    var req = buildLayoutRequest([f], getSettings());
+    var ipc = toIpcRequest(req);
+    S.files = [f];
+    S.fileView = 'list';
+    renderFileList();
+    var img = document.querySelector('#fileList .file-thumb img');
+    return {
+      ipcKeys: Object.keys(ipc).sort(),
+      reqHasSpecKeys: '_specKeys' in req,
+      dataUrl: req.files[0].dataUrl,
+      cacheHasSpecKeys: '_specKeys' in _cacheComparable(req),
+      thumbSrc: img ? img.getAttribute('src') : '',
+      listHtmlHasBigPreview: document.getElementById('fileList').innerHTML.indexOf('PREVIEW_BIG') >= 0
+    };
+  });
+  equal(slim.ipcKeys, ['files', 'pages', 'settings'], 'IPC 请求只带 Rust 认识的三个字段');
+  equal([slim.reqHasSpecKeys, slim.cacheHasSpecKeys, slim.dataUrl], [true, false, ''], 'pdf-page 不下发预览 dataUrl，缓存比较忽略 _specKeys');
+  equal([slim.thumbSrc, slim.listHtmlHasBigPreview], ['data:image/jpeg;base64,THUMB_SMALL', false], '列表缩略图优先使用 thumbUrl');
+
   await cdp('Browser.close');
   console.log('PASS: ' + checks + ' regression checks');
 }
