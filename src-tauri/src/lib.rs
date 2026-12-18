@@ -139,6 +139,7 @@ async fn open_ofd_images(ofd_path: String) -> Result<Vec<FileData>, String> {
                 orig_w: Some(img.width),
                 orig_h: Some(img.height),
                 thumb_url: String::new(),
+                hash: String::new(),
             });
         }
         Ok::<_, String>(results)

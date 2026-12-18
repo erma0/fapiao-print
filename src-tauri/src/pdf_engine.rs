@@ -327,6 +327,32 @@ pub struct FileData {
     /// 侧栏列表用小缩略图（data URL，最长边约 180px）
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub thumb_url: String,
+    /// 文件内容 SHA-256（小写十六进制）。用于「同一文件副本」的字节级去重（issue #73）：
+    /// 不依赖 OCR / 文字层能否识别出发票号，文件改名或散落在不同目录仍能命中。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash: String,
+}
+
+/// 流式计算文件内容 SHA-256（小写十六进制）；读取失败返回空串
+fn sha256_file(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut file = match std::fs::File::open(path) { Ok(f) => f, Err(_) => return String::new() };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return String::new(),
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// 对已读入内存的文件字节计算 SHA-256（小写十六进制）
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// Rendered PDF page image
@@ -785,6 +811,7 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                 orig_w: None,
                 orig_h: None,
                 thumb_url: String::new(),
+                hash: sha256_file(&path_str),
             });
         } else if ext == "xml" {
             // Return XML as a single entry with ext="xml" — frontend will call parse_xml_invoice
@@ -798,6 +825,7 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                 orig_w: None,
                 orig_h: None,
                 thumb_url: String::new(),
+                hash: sha256_file(&path_str),
             });
         } else {
             non_ofd_paths.push((path_str, name, ext, size));
@@ -826,6 +854,7 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                     orig_w: None,
                     orig_h: None,
                     thumb_url: String::new(),
+                    hash: sha256_file(path_str),
                 });
             }
 
@@ -888,6 +917,7 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                 orig_w: if img_orig_w > 0 { Some(img_orig_w) } else { None },
                 orig_h: if img_orig_h > 0 { Some(img_orig_h) } else { None },
                 thumb_url: thumb_data_url,
+                hash: sha256_hex(&bytes),
             })
         })
         .collect();

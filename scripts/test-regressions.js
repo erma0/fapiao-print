@@ -767,6 +767,108 @@ async function run() {
   equal([slim.reqHasSpecKeys, slim.cacheHasSpecKeys, slim.dataUrl], [true, false, ''], 'pdf-page 不下发预览 dataUrl，缓存比较忽略 _specKeys');
   equal([slim.thumbSrc, slim.listHtmlHasBigPreview], ['data:image/jpeg;base64,THUMB_SMALL', false], '列表缩略图优先使用 thumbUrl');
 
+  // issue #73：文件内容哈希（SHA-256）字节级去重——不依赖识别结果，
+  // 与发票号去重互补；同批次多页 PDF 不互相判重、重复副本整批删除。
+  const dedup = await evaluate(() => {
+    function mk(opts) {
+      var f = createFileObj(Object.assign({ name: 'x.png', type: 'png', ow: 100, oh: 100 }, opts));
+      f.checked = true;
+      return f;
+    }
+    function snapshot() {
+      return S.files.map(function(f) {
+        return { name: f.name, dup: !!f._dup, drop: !!f._dupDrop, suspect: !!f._dupSuspect, checked: !!f.checked };
+      });
+    }
+    var out = {};
+
+    // 1) 字节相同的两份无票号文件（识别失败）：按 hash 判重，保留第一份
+    var h = 'a'.repeat(64);
+    S.files = [
+      mk({ name: '未识别A.png', fileHash: h }),
+      mk({ name: '未识别B.png', fileHash: h })
+    ];
+    updateDuplicateMarks();
+    out.hashMarks = snapshot();
+    out.hashRemoved = removeDuplicates(true);
+    out.hashLeft = S.files.map(function(f) { return f.name; });
+
+    // 2) 不同字节但同发票号（如 PDF vs OFD）：仍按发票号判重
+    S.files = [
+      mk({ name: '电子票.pdf', type: 'pdf', invoiceNo: '12345678901234567890', fileHash: 'b'.repeat(64) }),
+      mk({ name: '电子票.ofd', type: 'ofd', invoiceNo: '12345678901234567890', fileHash: 'c'.repeat(64) })
+    ];
+    updateDuplicateMarks();
+    out.noMarks = snapshot();
+    out.noRemoved = removeDuplicates(true);
+    out.noLeft = S.files.map(function(f) { return f.name; });
+
+    // 3) 同一份多页 PDF（同批次、共享 hash）的各页不能互相判重；重复加载的第二份整批删除
+    function pdfBatch(batch, prefix) {
+      return [1, 2].map(function(n, i) {
+        var f = mk({ name: prefix + '_第' + n + '页.pdf', type: 'pdf', fileHash: 'd'.repeat(64) });
+        f._pdfPath = 'C:/tmp/multi.pdf';
+        f._batchId = batch;
+        f._pdfPageIdx = i;
+        return f;
+      });
+    }
+    S.files = pdfBatch('batch1', '多页');
+    updateDuplicateMarks();
+    out.singleBatchDup = S.files.map(function(f) { return !!f._dup; });
+    S.files = S.files.concat(pdfBatch('batch2', '多页副本'));
+    updateDuplicateMarks();
+    out.twoBatchMarks = snapshot();
+    out.twoBatchRemoved = removeDuplicates(true);
+    out.twoBatchLeft = S.files.map(function(f) { return f.name; });
+
+    // 4) hash 与发票号交叉：A(有票号)、B(同字节但未识别)、C(不同字节同票号) → 保留 A，删 B、C
+    S.files = [
+      mk({ name: 'A.pdf', type: 'pdf', invoiceNo: 'NO-X', fileHash: '9'.repeat(64) }),
+      mk({ name: 'B.pdf', type: 'pdf', fileHash: '9'.repeat(64) }),
+      mk({ name: 'C.pdf', type: 'pdf', invoiceNo: 'NO-X', fileHash: '8'.repeat(64) })
+    ];
+    updateDuplicateMarks();
+    out.crossMarks = snapshot();
+    out.crossRemoved = removeDuplicates(true);
+    out.crossLeft = S.files.map(function(f) { return f.name; });
+
+    // 5) 同销方+金额+日期的疑似重复仍只标记不自动删，也不进入 _dupDrop
+    S.files = [
+      mk({ name: '疑似1.png', sellerName: '某公司', amountTax: 100, invoiceDate: '2026-12-01', fileHash: 'e'.repeat(64) }),
+      mk({ name: '疑似2.png', sellerName: '某公司', amountTax: 100, invoiceDate: '2026-12-01', fileHash: 'f'.repeat(64) })
+    ];
+    updateDuplicateMarks();
+    out.sumMarks = snapshot();
+    out.sumRemoved = removeDuplicates(true);
+    out.sumLeft = S.files.map(function(f) { return f.name; });
+
+    // 6) 一键勾选：只勾选可靠的 hash 副本
+    S.files = [
+      mk({ name: '同内容A.png', fileHash: '1'.repeat(64) }),
+      mk({ name: '同内容B.png', fileHash: '1'.repeat(64) })
+    ];
+    out.selected = selectDuplicateExtras();
+    out.checkedNames = S.files.filter(function(f) { return f.checked; }).map(function(f) { return f.name; });
+    S.fileFilter = 'all';
+    return out;
+  });
+  equal(dedup.hashMarks, [
+    { name: '未识别A.png', dup: true, drop: false, suspect: false, checked: true },
+    { name: '未识别B.png', dup: true, drop: true, suspect: false, checked: true }
+  ], '文件哈希：同内容文件落第一份、其余标可删，不依赖识别结果');
+  equal([dedup.hashRemoved, dedup.hashLeft], [1, ['未识别A.png']], '文件哈希：自动去重只删后续副本');
+  equal(dedup.noMarks.map(m => m.drop), [false, true], '发票号去重：不同字节同票号仍判重');
+  equal([dedup.noRemoved, dedup.noLeft], [1, ['电子票.pdf']], '发票号去重：保留第一份');
+  equal(dedup.singleBatchDup, [false, false], '多页 PDF：同一份文件各页不互相判重');
+  equal(dedup.twoBatchMarks.map(m => [m.dup, m.drop]), [[true, false], [true, false], [true, true], [true, true]], '多页 PDF：重复加载的第二份整批标重复');
+  equal([dedup.twoBatchRemoved, dedup.twoBatchLeft], [2, ['多页_第1页.pdf', '多页_第2页.pdf']], '多页 PDF：重复副本整批删除');
+  equal(dedup.crossMarks.map(m => m.drop), [false, true, true], '去重交叉：hash 副本与同票号文件都标可删');
+  equal([dedup.crossRemoved, dedup.crossLeft], [2, ['A.pdf']], '去重交叉：保留第一份后其余副本全删');
+  equal(dedup.sumMarks.map(m => [m.dup, m.drop, m.suspect]), [[true, false, false], [true, false, true]], '疑似重复只标记不进入可删');
+  equal([dedup.sumRemoved, dedup.sumLeft], [0, ['疑似1.png', '疑似2.png']], '疑似重复不自动删除');
+  equal([dedup.selected, dedup.checkedNames], [1, ['同内容B.png']], '「重复」筛选一键勾选 hash 副本');
+
   await cdp('Browser.close');
   console.log('PASS: ' + checks + ' regression checks');
 }

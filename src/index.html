@@ -84,7 +84,7 @@
                 <button class="pf-btn pf-active" data-filter="all" onclick="setPrintedFilter('all')">全部</button>
                 <button class="pf-btn" data-filter="unprinted" onclick="setPrintedFilter('unprinted')">未打印</button>
                 <button class="pf-btn" data-filter="printed" onclick="setPrintedFilter('printed')">已打印</button>
-                <button class="pf-btn pf-dup" data-filter="duplicates" onclick="setFileFilter('duplicates')" title="筛选重复项并勾选可安全删除的重复（按发票号判定，会覆盖原有勾选）；同销售方+金额+日期的疑似重复仅标记不勾选">重复 <span id="duplicateCount"></span></button>
+                <button class="pf-btn pf-dup" data-filter="duplicates" onclick="setFileFilter('duplicates')" title="筛选重复项并勾选可安全删除的重复（按发票号 / 文件内容哈希判定，会覆盖原有勾选）；同销售方+金额+日期的疑似重复仅标记不勾选">重复 <span id="duplicateCount"></span></button>
               </div>
             </div>
           </div>
@@ -363,7 +363,7 @@
             <button class="tgl" id="toggleFileListMemory" onclick="toggleFileListMemory(this)" title="下次启动自动恢复发票列表"></button>
           </div>
           <div class="trow"><label class="tlbl">添加时自动去重</label>
-            <button class="tgl" id="toggleAutoDedup" onclick="togglePref('autoDedup',this)" title="识别出发票号码后每组保留最先加入的一份；同销售方+金额+日期仅标记不删"></button>
+            <button class="tgl" id="toggleAutoDedup" onclick="togglePref('autoDedup',this)" title="识别出发票号码或文件内容完全相同后每组保留最先加入的一份；同销售方+金额+日期仅标记不删"></button>
           </div>
         </div>
         <div class="sec">
