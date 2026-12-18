@@ -138,6 +138,9 @@ function createFileObj(opts) {
     // Disk path for the original file (when available).
     // Used by Rust to read bytes directly, skipping base64 encode/decode.
     _filePath: opts.filePath || '',
+    // 文件内容 SHA-256（读文件时顺带计算）：字节级去重依据（issue #73），
+    // 不依赖发票识别结果；同一份 PDF 拆出的多页共享同一个哈希
+    _fileHash: opts.fileHash || '',
     _pdfPath: opts.pdfPath || '',
     _pdfPageIdx: opts.pdfPageIdx != null ? opts.pdfPageIdx : -1,
     // Per-slot adjustment: scale & position within the layout slot
@@ -608,8 +611,21 @@ function readFileAsArrayBuffer(file) {
   });
 }
 
+// 用 Web Crypto 计算文件内容 SHA-256（小写十六进制）。
+// 非安全上下文（如 file:// 直接打开）没有 crypto.subtle，返回空串退化为仅发票信息去重。
+async function sha256BufferHex(buffer) {
+  if (!(window.crypto && crypto.subtle)) return '';
+  try {
+    var digest = await crypto.subtle.digest('SHA-256', buffer);
+    var b = new Uint8Array(digest), hex = '';
+    for (var i = 0; i < b.length; i++) hex += (b[i] < 16 ? '0' : '') + b[i].toString(16);
+    return hex;
+  } catch (e) { return ''; }
+}
+
 async function loadXmlFromFile(file, id, name, size) {
   var xmlClient = await waitForGlobal('__xmlClient');
+  var fileHash = await sha256BufferHex(await readFileAsArrayBuffer(file));
   var info = await xmlClient.parseXmlInvoice(file);
   if (!info.invoiceNo && !info.sellerName) {
     toast('无法识别的 XML 发票: ' + name);
@@ -624,6 +640,7 @@ async function loadXmlFromFile(file, id, name, size) {
     img: null,
     ow: 0,
     oh: 0,
+    fileHash: fileHash,
     _xmlInvoice: true
   });
   if (info.invoiceNo) fileObj.invoiceNo = info.invoiceNo;
@@ -644,6 +661,7 @@ async function loadXmlFromFile(file, id, name, size) {
 
 async function loadOfdFromFile(file, id, name, size) {
   var buffer = await readFileAsArrayBuffer(file);
+  var fileHash = await sha256BufferHex(buffer);
   var ofdClient = await waitForGlobal('__ofdClient');
   var result = await ofdClient.parseOfdFromArrayBuffer(buffer);
   var previewUrl = await svgToPngDataUrl(result.svg, result.pageWidth, result.pageHeight);
@@ -658,7 +676,8 @@ async function loadOfdFromFile(file, id, name, size) {
     img: null,
     ow: pxW,
     oh: pxH,
-    renderDpi: PDF_RENDER_DPI
+    renderDpi: PDF_RENDER_DPI,
+    fileHash: fileHash
   });
   var info = result.invoiceInfo || {};
   if (info.invoiceNo) fileObj.invoiceNo = info.invoiceNo;
@@ -685,6 +704,7 @@ var _pdfMissingFontToastShown = false;  // 防止批量加载时反复弹 toast
 
 async function loadPdfFromFile(file, id, name, size) {
   var buffer = await readFileAsArrayBuffer(file);
+  var fileHash = await sha256BufferHex(buffer);
   var srcBuffer = buffer.slice(0);
   var idb = await waitForGlobal('__idb');
   var pdfClient = await waitForGlobal('__pdfClient');
@@ -707,8 +727,11 @@ async function loadPdfFromFile(file, id, name, size) {
       srcPdfBytes: srcBuffer,
       srcPageIndex: p,
       srcPageWidthPt: pg.pdfWidthPt || 0,
-      srcPageHeightPt: pg.pdfHeightPt || 0
+      srcPageHeightPt: pg.pdfHeightPt || 0,
+      fileHash: fileHash
     });
+    // 同一次加载拆出的多页属于同一个文件实体（共享哈希，不能互相判重）
+    fileObj._batchId = id;
     // 补画的文字只存在于位图预览里：导出/打印必须走位图，否则又会嵌回缺字的源页
     if (pg.rawFallback) fileObj._forceRaster = true;
 
@@ -745,6 +768,7 @@ async function loadPdfFromFile(file, id, name, size) {
 }
 
 async function loadImageFromFile(file, id, name, size, ext) {
+  var fileHash = await sha256BufferHex(await readFileAsArrayBuffer(file));
   var dataUrl = await new Promise(function(resolve, reject) {
     var reader = new FileReader();
     reader.onload = function() { resolve(reader.result); };
@@ -760,7 +784,8 @@ async function loadImageFromFile(file, id, name, size, ext) {
   return createFileObj({
     id: id, name: name, size: size, type: ext,
     previewUrl: dataUrl, img: img,
-    ow: img.naturalWidth, oh: img.naturalHeight
+    ow: img.naturalWidth, oh: img.naturalHeight,
+    fileHash: fileHash
   });
 }
 
@@ -1071,37 +1096,75 @@ function getDupKey(f) {
   return null;
 }
 
-// 标记重复发票：同 key 出现多次的文件置 _dup=true（保留第一份为原迹）
+// 文件去重实体 id：单文件一个实体；一份 PDF 拆出的所有页共享同一次加载的批次 id，
+// 视为同一个文件实体（多页不能互相判重，整份文件被复制时整批删除）。
+function getFileEntityId(f) {
+  return f._batchId ? 'pdf:' + f._batchId : f.id;
+}
+
+// 标记重复项（issue #73 文件哈希字节级去重，与发票信息去重互补）：
+//   1. 发票信息去重：同 key（no: 发票号 / sum: 销方+金额+日期）出现多次 → 重复
+//   2. 文件内容去重：_fileHash 相同的文件实体出现多个 → 重复（不依赖识别是否成功）
+// 每组第一份（按 S.files 顺序）保留，其余副本满足“可靠”条件时置 _dupDrop 供删除/勾选；
+// sum: 疑似组只置 _dup 与 _dupSuspect，不自动删。
 function updateDuplicateMarks() {
-  var counts = {};
+  var counts = {}, firstFid = {};
   for (var i = 0; i < S.files.length; i++) {
-    var k = getDupKey(S.files[i]);
-    if (k) counts[k] = (counts[k] || 0) + 1;
+    var f = S.files[i];
+    if (f._placeholder || f._loading) continue;
+    var k = getDupKey(f);
+    if (!k) continue;
+    counts[k] = (counts[k] || 0) + 1;
+    if (!firstFid[k]) firstFid[k] = f.id;
+  }
+  // 文件级计数：同一文件实体只算一次（多页 PDF 各页共享 _fileHash 与批次 id）
+  var hashCounts = {}, firstEntity = {}, seenEntity = {};
+  for (var i = 0; i < S.files.length; i++) {
+    var f = S.files[i];
+    if (f._placeholder || f._loading || !f._fileHash) continue;
+    var eid = getFileEntityId(f);
+    if (seenEntity[eid]) continue;
+    seenEntity[eid] = true;
+    hashCounts[f._fileHash] = (hashCounts[f._fileHash] || 0) + 1;
+    if (!firstEntity[f._fileHash]) firstEntity[f._fileHash] = eid;
   }
   for (var i = 0; i < S.files.length; i++) {
-    var k = getDupKey(S.files[i]);
-    S.files[i]._dup = !!k && counts[k] > 1;
+    var f = S.files[i];
+    if (f._placeholder || f._loading) {
+      f._dup = false; f._dupDrop = false; f._dupSuspect = false;
+      continue;
+    }
+    var k = getDupKey(f);
+    var dupKey = !!k && counts[k] > 1;
+    var dupHash = !!f._fileHash && hashCounts[f._fileHash] > 1;
+    f._dup = dupKey || dupHash;
+    var drop = false, suspect = false;
+    if (dupKey) {
+      if (k.indexOf('no:') === 0) drop = firstFid[k] !== f.id;
+      else suspect = firstFid[k] !== f.id;
+    }
+    if (dupHash && firstEntity[f._fileHash] !== getFileEntityId(f)) drop = true;
+    f._dupDrop = drop;
+    f._dupSuspect = suspect && !drop;
   }
   var dupCount = S.files.filter(function(f) { return f._dup; }).length;
   var dupEl = document.getElementById('duplicateCount');
   if (dupEl) dupEl.textContent = dupCount ? '(' + dupCount + ')' : '';
 }
 
-// 删除每组第一份之后的重复项。仅处理按发票号判定的可靠重复（no: key）；
-// sum:（同销售方+金额+日期）疑似重复可能是同日同额的两张真发票，只标记不删除，
-// 交由人工勾选处理。无 key、加载骨架一律不动。
+// 删除重复组中除第一份外的副本。可靠重复 = no: 发票号相同 或 文件内容哈希相同
+// （_dupDrop，updateDuplicateMarks 计算）；sum:（同销售方+金额+日期）疑似重复
+// 可能是同日同额的两张真发票，只标记不删除，交由人工勾选处理。
+// 无 key、加载骨架一律不动。
 // silent=true 为自动去重路径（识别完成后），删除后仍会 toast 告知用户。
 function removeDuplicates(silent) {
-  var seen = {};
+  updateDuplicateMarks();
   var removed = 0;
   var active = _activeFileIdx >= 0 ? S.files[_activeFileIdx] : null;
   S.files = S.files.filter(function(f) {
-    if (f._placeholder || f._loading) return true;
-    var key = getDupKey(f);
-    if (!key || key.indexOf('no:') !== 0) return true;
-    if (seen[key]) { removed++; return false; }
-    seen[key] = true;
-    return true;
+    if (f._placeholder || f._loading || !f._dupDrop) return true;
+    removed++;
+    return false;
   });
   _activeFileIdx = active ? S.files.indexOf(active) : -1;
   updateDuplicateMarks();
@@ -1120,8 +1183,9 @@ function removeDuplicates(silent) {
 }
 
 // 一键勾选每组第一份之后的重复项，配合删除按钮安全去重。
-// 仅勾选按发票号判定的可靠重复（no: key）；sum:（同销售方+金额+日期）疑似重复
-// 只保留 ⚠ 标记供人工核对——同日同销售方同金额的两张真发票会被误判，不能自动勾选删除。
+// 可靠重复（发票号相同，或文件内容哈希相同）勾选除首份外的副本；
+// sum:（同销售方+金额+日期）疑似重复只保留 ⚠ 标记供人工核对——同日同销售方同金额的
+// 两张真发票会被误判，不能自动勾选删除。
 // 注意：此操作会覆盖用户原有勾选，toast 中明确提示。
 function selectDuplicateExtras() {
   updateDuplicateMarks();
@@ -1129,22 +1193,16 @@ function selectDuplicateExtras() {
     toast('未发现重复项');
     return 0;
   }
-  var seen = {};
   var selected = 0;
   var suspected = 0;
   S.files.forEach(function(f) {
-    if (f._loading || !f._dup) {
+    if (f._placeholder || f._loading || !f._dup) {
       f.checked = false;
       return;
     }
-    var key = getDupKey(f);
-    if (seen[key]) {
-      if (key.indexOf('no:') === 0) { f.checked = true; selected++; }
-      else { f.checked = false; suspected++; }
-    } else {
-      seen[key] = true;
-      f.checked = false;
-    }
+    f.checked = !!f._dupDrop;
+    if (f._dupDrop) selected++;
+    else if (f._dupSuspect) suspected++;
   });
   S.fileFilter = 'duplicates';
   S.printedFilter = 'all';
@@ -3779,7 +3837,7 @@ applyPerSectionLabelWidth();
 (function() {
   function showApp() {
     // 与 package.json 的 version 保持一致（纯静态站点无构建步骤，需手动同步）
-    APP_VERSION = '3.6.3';
+    APP_VERSION = '3.6.4';
     var el = document.getElementById('stVersionText');
     if (el) el.textContent = 'v' + APP_VERSION;
     console.log('发票酱 ' + APP_VERSION);
