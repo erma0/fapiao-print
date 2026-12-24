@@ -114,6 +114,7 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 300 DPI 
 - **Rust lopdf**：图片走像素烘焙 + `adjustment.rotation=0`；PDF 页面走 cm 矩阵（rotation 保留），两路径语义等价
 - **web**（pdf-lib）：`drawImage/drawPage` 的 rotate 绕 **(x,y) 锚点**（未旋转盒左下角）且正角度为逆时针——须传 `degrees(-rot)` 并换算锚点 `(cx,cy) - R·(w/2,h/2)`；水印角度同样取负
 - **验证方法**：红色象限测试源 + WinRT `render_pdf_pages` 渲染输出找红色质心，断言落点象限
+- **全局旋转默认「自动适配」**：`globalRotation='auto'` 即「槽位横竖 ≠ 图片横竖（`getObjDims`）则转 90°」（等价 A4 打印的自动转向），预览 `getRotation` / 打印 `getEffectiveRotation` / HTML 兑底三处镜像；默认值两处同步——`index.html` 的 `auto` 选项 `selected`、`resetSettings` 写 `'auto'`；`loadSettings` 只在已保存值存在时恢复，老用户配置不受默认值变更影响；相纸模式开启时仍强制 `'0'`
 
 ### 预览与版面交互
 

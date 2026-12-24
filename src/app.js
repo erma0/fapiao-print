@@ -5499,7 +5499,7 @@ function resetSettings(scope) {
   document.getElementById('gapH').value = 3; document.getElementById('gapHN').value = 3;
   document.getElementById('gapV').value = 3; document.getElementById('gapVN').value = 3;
   document.getElementById('fitMode').value = 'fit';
-  document.getElementById('globalRotation').value = '0';
+  document.getElementById('globalRotation').value = 'auto';
   document.getElementById('customW').value = 210;
   document.getElementById('customH').value = 297;
   document.getElementById('customScale').value = 100; document.getElementById('customScaleN').value = 100;
