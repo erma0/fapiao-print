@@ -64,7 +64,7 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 300 DPI 
 
 **lopdf 直通** `generate_pdf_passthrough()`：
 
-- PDF 页面 → `extract_page_as_form_xobject()` 提取为 Form XObject（矢量保真），标注（印章/签章）从 `/Annots` 经 `/AP /N` 烘焙进内容流（跳过隐藏标注；后缀 `Q` 必须先于标注绘制命令）
+- PDF 页面 → `extract_page_as_form_xobject()` 提取为 Form XObject（矢量保真），标注（印章/签章）从 `/Annots` 经 `/AP /N` 烘焙进内容流（跳过隐藏标注；后缀 `Q` 必须先于标注绘制命令）。注标要兼容真实签章 PDF 的合法写法：`/Annots` 可为直接数组、间接引用或单字典（元素可为内联字典）；`/AP /N` 可为流或外观状态字典（按 `/AS` 取，无 `/AS` 时优先内容非空的流，避开 Off 空流）；`/Rect`、`/BBox`、`/Matrix` 数组及其元素可为间接引用；注标缺属性时沿 `/Parent`（AcroForm 字段/控件拆分）找；外观 `/Matrix` 按 PDF 12.5.5 先把 BBox 变换后再映射到 `Rect`（直接用未变换 BBox 算缩放会翻转/偏移）
 - 图片/OFD → `image_to_lopdf_xobject()` 编码为 JPEG DCTDecode Image XObject；旋转烘焙进像素（`RENDER_DPI=300` 换算 pt）
 - 图片 XObject 的 `/ColorSpace` 由 `build_lopdf_jpeg_xobject()` 按 JPEG SOF 段的真实分量数决定（灰度=`DeviceGray`），**禁止调用方硬编码**——错声明会让 PDFium 按 3 字节/像素解读，画面横向三连 + 彩色重影（issue #66）
 - 源 PDF `/Rotate` 属性烘焙进内容流前缀（PDF spec：显示时顺时针旋转），90=`[0 -1 1 0 0 w]`、180=`[-1 0 0 -1 w h]`、270=`[0 1 -1 0 h 0]`

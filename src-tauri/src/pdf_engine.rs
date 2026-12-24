@@ -4807,17 +4807,70 @@ fn trim_box_to_crop_pt(
     Some((cx, cy, cw, ch))
 }
 
+/// 读取注标属性：注标字典缺失时沿 /Parent（AcroForm 字段 / 控件拆分写法）查找。
+/// 部分签章系统把 /AP、/Rect 等放在父字段上，只认注标本身会让整页印章被跳过。
+fn annot_lookup(
+    source: &lopdf::Document,
+    annot: &lopdf::Dictionary,
+    key: &[u8],
+) -> Option<lopdf::Object> {
+    let mut dict = annot.clone();
+    for _ in 0..5 {
+        if let Ok(value) = dict.get(key) {
+            return Some(value.clone());
+        }
+        match dict.get(b"Parent") {
+            Ok(lopdf::Object::Reference(id)) => match source.get_dictionary(*id) {
+                Ok(parent) => dict = parent.clone(),
+                Err(_) => return None,
+            },
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// 解析数字数组；数组本身和元素都允许是间接引用（/Rect、/BBox 被做成间接对象时
+/// 旧逻辑直接 continue 会丢掉整条注标，印章消失）。
+fn parse_number_array(doc: &lopdf::Document, obj: &lopdf::Object) -> Vec<f32> {
+    let number_of = |o: &lopdf::Object| -> Option<f32> {
+        match o {
+            lopdf::Object::Real(f) => Some(*f),
+            lopdf::Object::Integer(i) => Some(*i as f32),
+            lopdf::Object::Reference(id) => match doc.get_object(*id).ok()? {
+                lopdf::Object::Real(f) => Some(*f),
+                lopdf::Object::Integer(i) => Some(*i as f32),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let resolved = match obj {
+        lopdf::Object::Reference(id) => match doc.get_object(*id) {
+            Ok(o) => o,
+            Err(_) => return Vec::new(),
+        },
+        other => other,
+    };
+    match resolved {
+        lopdf::Object::Array(arr) => arr.iter().filter_map(number_of).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// 解析注标的正常外观流（/AP /N）。
 /// /N 有两种形态：外观流本身（直接或引用），或「外观状态字典」（签章/印章系统
 /// 常见，键是状态名、值是流）。后者若直接跳过，注标会被整条丢弃——表现为印章
-/// 在导出/打印的 PDF 中消失。状态字典按 /AS 当前状态取，缺省取第一个有效外观流。
+/// 在导出/打印的 PDF 中消失。状态字典按 /AS 当前状态取；缺省优先取内容非空的
+/// 外观流（"Off" 之类的空状态流会让印章画成空白），全部为空则取第一个有效流。
 fn resolve_annot_normal_appearance(
     source: &lopdf::Document,
     annot: &lopdf::Dictionary,
 ) -> Option<lopdf::Object> {
-    let ap_dict = match annot.get(b"AP") {
-        Ok(lopdf::Object::Dictionary(d)) => d.clone(),
-        Ok(lopdf::Object::Reference(id)) => source.get_dictionary(*id).ok()?.clone(),
+    let ap_obj = annot_lookup(source, annot, b"AP")?;
+    let ap_dict = match ap_obj {
+        lopdf::Object::Dictionary(d) => d,
+        lopdf::Object::Reference(id) => source.get_dictionary(id).ok()?.clone(),
         _ => return None,
     };
     let n_obj = ap_dict.get(b"N").ok()?.clone();
@@ -4837,19 +4890,32 @@ fn resolve_annot_normal_appearance(
                 };
                 if matches!(resolved, lopdf::Object::Stream(_)) { Some(obj.clone()) } else { None }
             };
-            if let Ok(lopdf::Object::Name(state)) = annot.get(b"AS") {
+            let non_empty = |obj: &lopdf::Object| -> bool {
+                let resolved = match obj {
+                    lopdf::Object::Reference(id) => source.get_object(*id).ok(),
+                    other => Some(other),
+                };
+                matches!(resolved, Some(lopdf::Object::Stream(s)) if !s.content.is_empty())
+            };
+            if let Some(lopdf::Object::Name(state)) = annot_lookup(source, annot, b"AS") {
                 if let Ok(obj) = states.get(state.as_slice()) {
                     if let Some(found) = pick(obj) {
                         return Some(found);
                     }
                 }
             }
+            let mut fallback: Option<lopdf::Object> = None;
             for (_key, value) in states.iter() {
                 if let Some(found) = pick(value) {
-                    return Some(found);
+                    if non_empty(value) {
+                        return Some(found);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(found);
+                    }
                 }
             }
-            None
+            fallback
         }
         _ => None,
     }
@@ -5024,8 +5090,8 @@ fn extract_page_as_form_xobject(
 
             for (annot_idx, annot_dict) in annot_dicts.iter().enumerate() {
                 // Skip hidden annotations (F bit 2 = Hidden)
-                if let Some(lopdf::Object::Integer(f)) = annot_dict.get(b"F").ok() {
-                    if *f & 2 != 0 { continue; }
+                if let Some(lopdf::Object::Integer(f)) = annot_lookup(source, annot_dict, b"F") {
+                    if f & 2 != 0 { continue; }
                 }
 
                 // Get /AP → /N (normal appearance)；兼容「外观状态字典」形态
@@ -5034,23 +5100,10 @@ fn extract_page_as_form_xobject(
                     None => continue,
                 };
 
-                // Get annotation Rect [x1 y1 x2 y2]
-                let rect: Vec<f32> = match annot_dict.get(b"Rect") {
-                    Ok(lopdf::Object::Array(arr)) => {
-                        arr.iter().filter_map(|o| match o {
-                            lopdf::Object::Real(f) => Some(*f),
-                            lopdf::Object::Integer(i) => Some(*i as f32),
-                            lopdf::Object::Reference(id) => {
-                                source.get_object(*id).ok().and_then(|obj| match obj {
-                                    lopdf::Object::Real(f) => Some(*f),
-                                    lopdf::Object::Integer(i) => Some(*i as f32),
-                                    _ => None,
-                                })
-                            }
-                            _ => None,
-                        }).collect()
-                    }
-                    _ => continue,
+                // Get annotation Rect [x1 y1 x2 y2]（数组/元素可为间接引用，缺失时看 /Parent）
+                let rect: Vec<f32> = match annot_lookup(source, annot_dict, b"Rect") {
+                    Some(obj) => parse_number_array(source, &obj),
+                    None => continue,
                 };
                 if rect.len() != 4 { continue; }
 
@@ -5081,29 +5134,16 @@ fn extract_page_as_form_xobject(
                 }
 
                 // Get the appearance BBox and Matrix from the deep-copied object
+                // （深拷贝后 BBox/Matrix 指向输出文档内的副本，须按 output_doc 解引用）
                 let (bbox, ap_matrix) = match output_doc.get_object(ap_xobj_id) {
                     Ok(lopdf::Object::Stream(s)) => {
-                        let bb = match s.dict.get(b"BBox") {
-                            Ok(lopdf::Object::Array(arr)) => {
-                                arr.iter().filter_map(|o| match o {
-                                    lopdf::Object::Real(f) => Some(*f),
-                                    lopdf::Object::Integer(i) => Some(*i as f32),
-                                    _ => None,
-                                }).collect()
-                            }
-                            _ => vec![],
-                        };
+                        let bb = s.dict.get(b"BBox").ok()
+                            .map(|o| parse_number_array(output_doc, o))
+                            .unwrap_or_default();
                         // Appearance Matrix [a b c d e f] — identity if absent
-                        let mat: Vec<f32> = match s.dict.get(b"Matrix") {
-                            Ok(lopdf::Object::Array(arr)) => {
-                                arr.iter().filter_map(|o| match o {
-                                    lopdf::Object::Real(f) => Some(*f),
-                                    lopdf::Object::Integer(i) => Some(*i as f32),
-                                    _ => None,
-                                }).collect()
-                            }
-                            _ => vec![],
-                        };
+                        let mat = s.dict.get(b"Matrix").ok()
+                            .map(|o| parse_number_array(output_doc, o))
+                            .unwrap_or_default();
                         (bb, mat)
                     }
                     _ => (vec![], vec![]),
@@ -5126,14 +5166,6 @@ fn extract_page_as_form_xobject(
                 let bh = by2 - by1;
                 if bw.abs() < 0.01 || bh.abs() < 0.01 { continue; }
 
-                // Build transform: Rect_mapping × Appearance_Matrix
-                // Rect_mapping maps BBox → Rect: [sx 0 0 sy tx ty]
-                // If appearance has /Matrix [a b c d e f], compose: Rect_mapping × Matrix
-                let sx = (rx2 - rx1) / bw;
-                let sy = (ry2 - ry1) / bh;
-                let tx = rx1 - sx * bx1;
-                let ty = ry1 - sy * by1;
-
                 let (ma, mb, mc, md, me, mf) = if ap_matrix.len() == 6 {
                     (ap_matrix[0], ap_matrix[1], ap_matrix[2],
                      ap_matrix[3], ap_matrix[4], ap_matrix[5])
@@ -5141,16 +5173,43 @@ fn extract_page_as_form_xobject(
                     (1.0, 0.0, 0.0, 1.0, 0.0, 0.0) // identity
                 };
 
-                // 最终 CTM = A × M（先应用外观 /Matrix，再把 BBox 映射到 Rect）：
-                // [x y 1] × M × A，展开后 b、c 分量交叉使用 sy、sx 缩放。
-                // 注意 b 用 sy、c 用 sx（等同 sy*mb / sx*mc）——写成 sx*mb / sy*mc
-                // 会在 /Matrix 含旋转且 Rect 非等比缩放时把印章翻转/错位。
-                let cm_a = sx * ma;
-                let cm_b = sy * mb;
-                let cm_c = sx * mc;
-                let cm_d = sy * md;
-                let cm_e = sx * me + tx;
-                let cm_f = sy * mf + ty;
+                // PDF 12.5.5：先按外观 /Matrix 变换 BBox，得到外观坐标系下的真实包围盒，
+                // 再把该包围盒映射到注标 Rect。直接拿未变换的 BBox 算缩放，/Matrix 带
+                // 旋转/斜切且 Rect 与 BBox 不等比时印章会翻转或偏移出可见区域。
+                let (tbx1, tby1, tbx2, tby2) = if ap_matrix.len() == 6 {
+                    let mut min_x = f32::INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for (x, y) in [(bx1, by1), (bx1, by2), (bx2, by1), (bx2, by2)] {
+                        let tx = ma * x + mc * y + me;
+                        let ty = mb * x + md * y + mf;
+                        min_x = min_x.min(tx);
+                        min_y = min_y.min(ty);
+                        max_x = max_x.max(tx);
+                        max_y = max_y.max(ty);
+                    }
+                    (min_x, min_y, max_x, max_y)
+                } else {
+                    (bx1, by1, bx2, by2)
+                };
+                let tw = tbx2 - tbx1;
+                let th = tby2 - tby1;
+                if tw.abs() < 0.01 || th.abs() < 0.01 { continue; }
+
+                // 最终变换 = M × S（先按 /Matrix 变换外观坐标，再把变换后的 BBox 映射到 Rect）。
+                // 行向量约定 [x y 1] × M × S，展开后：a=ma*sx、b=mb*sy、c=mc*sx、d=md*sy、
+                // e=me*sx+tx、f=mf*sy+ty。
+                let sx = (rx2 - rx1) / tw;
+                let sy = (ry2 - ry1) / th;
+                let tx = rx1 - sx * tbx1;
+                let ty = ry1 - sy * tby1;
+                let cm_a = ma * sx;
+                let cm_b = mb * sy;
+                let cm_c = mc * sx;
+                let cm_d = md * sy;
+                let cm_e = me * sx + tx;
+                let cm_f = mf * sy + ty;
 
                 // Use a unique prefix to avoid name collisions with existing XObjects
                 let annot_name = format!("__Annot{}", annot_idx);
@@ -7275,5 +7334,195 @@ mod annotation_tests {
             _ => panic!("XObject 不是字典"),
         };
         assert!(xobjs.get(b"__Annot0").is_ok(), "注标外观未注册进资源字典");
+    }
+
+    /// 取提取结果中 `/__AnnotN Do` 前一条 `q ... cm` 的 6 个矩阵分量（测试页无旋转/裁剪）
+    fn annot_cm(content_text: &str, idx: usize) -> Vec<f32> {
+        let marker = format!("/__Annot{} Do", idx);
+        let pos = content_text.find(&marker)
+            .unwrap_or_else(|| panic!("未找到 {}: {}", marker, content_text));
+        let head = &content_text[..pos];
+        let cm_pos = head.rfind(" cm").expect("未找到 cm");
+        let mut nums: Vec<f32> = head[..cm_pos]
+            .split_whitespace()
+            .rev()
+            .take(6)
+            .map(|s| s.parse::<f32>().expect("cm 分量解析失败"))
+            .collect();
+        nums.reverse();
+        assert_eq!(nums.len(), 6, "cm 分量不足: {}", content_text);
+        nums
+    }
+
+    /// issue #72：/Rect 为间接引用 + 外观 /Matrix 带旋转（BBox 与 Rect 不等比）
+    /// 时，按 PDF 12.5.5 先把 BBox 经 /Matrix 变换再映射到 Rect，四个角点应恰好落满 Rect
+    #[test]
+    fn test_bake_stamp_with_indirect_rect_and_rotated_matrix_fits_rect() {
+        use lopdf::{dictionary, Object, Stream};
+        let mut src = lopdf::Document::with_version("1.4");
+        let ap = src.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 50.into()],
+                "Matrix" => vec![0.into(), 1.into(), (-1).into(), 0.into(), 0.into(), 0.into()],
+            },
+            b"0 0 1 rg 0 0 100 50 re f".to_vec(),
+        ));
+        let rect = src.add_object(vec![10.into(), 10.into(), 60.into(), 210.into()]);
+        let annot = src.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Stamp",
+            "Rect" => Object::Reference(rect),
+            "F" => 4,
+            "AP" => dictionary! { "N" => Object::Reference(ap) },
+        });
+        let content = src.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let pages = src.new_object_id();
+        let page = src.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages),
+            "Contents" => Object::Reference(content),
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Annots" => vec![Object::Reference(annot)],
+        });
+        src.objects.insert(pages, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page)],
+            "Count" => 1,
+        }));
+        let catalog = src.add_object(dictionary! { "Type" => "Catalog", "Pages" => Object::Reference(pages) });
+        src.trailer.set("Root", catalog);
+
+        let mut out = lopdf::Document::with_version("1.4");
+        let mut id_map = std::collections::HashMap::new();
+        let (xobj_id, _, _) = extract_page_as_form_xobject(&src, page, &mut out, &mut id_map, None).unwrap();
+        let content = out.get_object(xobj_id).unwrap().as_stream().unwrap().get_plain_content().unwrap();
+        let text = String::from_utf8_lossy(&content);
+        let cm = annot_cm(&text, 0);
+        let (a, b, c, d, e, f) = (cm[0], cm[1], cm[2], cm[3], cm[4], cm[5]);
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for (x, y) in [(0.0f32, 0.0f32), (100.0, 0.0), (0.0, 50.0), (100.0, 50.0)] {
+            xs.push(a * x + c * y + e);
+            ys.push(b * x + d * y + f);
+        }
+        let (min_x, max_x) = xs.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(mn, mx), v| (mn.min(*v), mx.max(*v)));
+        let (min_y, max_y) = ys.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(mn, mx), v| (mn.min(*v), mx.max(*v)));
+        assert!((min_x - 10.0).abs() < 0.01 && (max_x - 60.0).abs() < 0.01, "X 未落满 Rect: {}..{} content={}", min_x, max_x, text);
+        assert!((min_y - 10.0).abs() < 0.01 && (max_y - 210.0).abs() < 0.01, "Y 未落满 Rect: {}..{} content={}", min_y, max_y, text);
+    }
+
+    /// AcroForm 字段/控件拆分写法：注标本身只有 /Parent，/AP 与 /Rect 在父字段上
+    #[test]
+    fn test_bake_widget_annotation_inherits_ap_and_rect_from_parent() {
+        use lopdf::{dictionary, Object, Stream};
+        let mut src = lopdf::Document::with_version("1.4");
+        let ap = src.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            },
+            b"0 0 1 rg 0 0 10 10 re f".to_vec(),
+        ));
+        let parent = src.add_object(dictionary! {
+            "FT" => "Sig",
+            "Rect" => vec![20.into(), 20.into(), 120.into(), 120.into()],
+            "AP" => dictionary! { "N" => Object::Reference(ap) },
+        });
+        let annot = src.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Parent" => Object::Reference(parent),
+            "F" => 4,
+        });
+        let content = src.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let pages = src.new_object_id();
+        let page = src.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages),
+            "Contents" => Object::Reference(content),
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Annots" => vec![Object::Reference(annot)],
+        });
+        src.objects.insert(pages, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page)],
+            "Count" => 1,
+        }));
+        let catalog = src.add_object(dictionary! { "Type" => "Catalog", "Pages" => Object::Reference(pages) });
+        src.trailer.set("Root", catalog);
+
+        let mut out = lopdf::Document::with_version("1.4");
+        let mut id_map = std::collections::HashMap::new();
+        let (xobj_id, _, _) = extract_page_as_form_xobject(&src, page, &mut out, &mut id_map, None).unwrap();
+        let text = String::from_utf8_lossy(&out.get_object(xobj_id).unwrap().as_stream().unwrap().get_plain_content().unwrap()).to_string();
+        assert!(text.contains("/__Annot0 Do"), "父字段上的注标未被烘焙: {}", text);
+        let cm = annot_cm(&text, 0);
+        assert!((cm[4] - 20.0).abs() < 0.01 && (cm[5] - 20.0).abs() < 0.01, "Rect 未从 Parent 继承: {:?}", cm);
+    }
+
+    /// 外观状态字典无 /AS 时优先选内容非空的外观流（Off 空流不能把印章画成空白）
+    #[test]
+    fn test_bake_annotation_skips_empty_state_appearance() {
+        use lopdf::{dictionary, Object, Stream};
+        let mut src = lopdf::Document::with_version("1.4");
+        let empty = src.add_object(Stream::new(dictionary! {}, b"".to_vec()));
+        let ap = src.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            },
+            b"0 0 1 rg 0 0 10 10 re f".to_vec(),
+        ));
+        let states = src.add_object(dictionary! {
+            "Off" => Object::Reference(empty),
+            "On" => Object::Reference(ap),
+        });
+        let annot = src.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Stamp",
+            "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "F" => 4,
+            "AP" => dictionary! { "N" => Object::Reference(states) },
+        });
+        let content = src.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let pages = src.new_object_id();
+        let page = src.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages),
+            "Contents" => Object::Reference(content),
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Annots" => vec![Object::Reference(annot)],
+        });
+        src.objects.insert(pages, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page)],
+            "Count" => 1,
+        }));
+        let catalog = src.add_object(dictionary! { "Type" => "Catalog", "Pages" => Object::Reference(pages) });
+        src.trailer.set("Root", catalog);
+
+        let mut out = lopdf::Document::with_version("1.4");
+        let mut id_map = std::collections::HashMap::new();
+        let (xobj_id, _, _) = extract_page_as_form_xobject(&src, page, &mut out, &mut id_map, None).unwrap();
+        let stream = out.get_object(xobj_id).unwrap().as_stream().unwrap();
+        let text = String::from_utf8_lossy(&stream.get_plain_content().unwrap()).to_string();
+        assert!(text.contains("/__Annot0 Do"), "注标未被绘制: {}", text);
+        let res = match stream.dict.get(b"Resources").unwrap() {
+            Object::Dictionary(d) => d,
+            Object::Reference(id) => out.get_dictionary(*id).unwrap(),
+            _ => panic!("Resources 不是字典"),
+        };
+        let xobjs = match res.get(b"XObject").unwrap() {
+            Object::Dictionary(d) => d,
+            Object::Reference(id) => out.get_dictionary(*id).unwrap(),
+            _ => panic!("XObject 不是字典"),
+        };
+        let ap_id = xobjs.get(b"__Annot0").unwrap().as_reference().unwrap();
+        let ap_content = out.get_object(ap_id).unwrap().as_stream().unwrap().get_plain_content().unwrap();
+        assert!(!ap_content.is_empty(), "选中了空的 Off 外观流");
     }
 }
