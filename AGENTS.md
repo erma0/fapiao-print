@@ -158,7 +158,7 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 300 DPI 
 
 ### 文件加载与列表管理
 
-**批量加载** `processFilesIncremental`：`open_invoice_files({paths})` 一次 IPC 读全部 → `Promise.all` 并行渲染 → `setInterval` 定时批量刷 DOM + toast 100ms 防抖。图片缩略图带 EXIF 烘焙与原始尺寸（`origW/origH`）；预览 PDF 用 `PDF_PREVIEW_DPI=150`，WinRT 直接输出 JPEG（不再 PNG 中转），长边限 2200px 并回填有效 `renderDpi`；每页同时返回 `thumbDataUrl`（≤180px），侧栏列表优先用 `f.thumbUrl || f.previewUrl`；打印/保存独立走 300 DPI 矢量管道互不影响。滑块 `oninput` 经 `schedulePreview()` 按帧合并重绘；`showApp()` 单次执行。
+**批量加载** `processFilesIncremental`：`open_invoice_files({paths})` 一次 IPC 读全部 → `Promise.all` 并行渲染 → `setInterval` 定时批量刷 DOM + toast 100ms 防抖。图片缩略图带 EXIF 烘焙与原始尺寸（`origW/origH`），预览缩略图长边上限 `THUMB_MAX_DIM=1600`（Lanczos3 + JPEG q85）；预览 PDF 用 `PDF_PREVIEW_DPI=150`，WinRT 直接输出 JPEG（不再 PNG 中转），长边限 2200px 并回填有效 `renderDpi`；每页同时返回 `thumbDataUrl`（≤180px），侧栏列表优先用 `f.thumbUrl || f.previewUrl`；打印/保存独立走 300 DPI 矢量管道互不影响。滑块 `oninput` 经 `schedulePreview()` 按帧合并重绘；`showApp()` 单次执行。
 
 **PDF 渲染双引擎**：首选 WinRT（`render_pdf_pages`，`check_winrt_pdf_available()` 启动检测）→ 失败回退 PDFium（`render_pdf_pages_pdfium`）。
 
@@ -180,7 +180,7 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 300 DPI 
 
 **清晰度体检与打印自动增强**（v2.6.6，issue #39）：`audit_clarity`（`async fn` + `spawn_blocking`）只读文件头毫秒级算每张发票折算打印 DPI（矢量电子发票 `kind='vector'` 与分辨率无关刻意不参与），低于阈值前端打 `clarity-badge` ⚠ 徽章；`S.feat.autoEnhance` 开启后打印/保存时对**全部图片源**自动增强（v2.6.13 按用户反馈调整：原先按 DPI 阈值筛选是**有意设计**、阈值亦可自定义，现改为一律增强，`enhanceMinDpi` 仅作体检 ⚠ 徽章阈值），读原图全分辨率、预览缩略图永不作增强源。
 
-**白边裁剪坐标换算**（v2.6.6，issue #38）：`trimmedBox` 基于预览缩略图（`THUMB_MAX_DIM=600`）坐标，而图片文件 `ow/oh` 是原图尺寸——进 `SlotSpec.trimBox` 前必须按 `ow/tw`、`oh/th` 比例换算到原图坐标（否则 Rust 读全分辨率原图执行裁剪时整体偏移，打印与预览不一致）；PDF/OFD 页面 `ow/oh` 即渲染位图尺寸，无需换算。裁剪走 `trim_images_batch`（`async fn` + `spawn_blocking`，Rust 内 rayon 并行，一次 IPC 返回整批 `[Option<TrimImageResult>]`，单张失败为 `null` 由前端跳过）。
+**白边裁剪坐标换算**（v2.6.6，issue #38）：`trimmedBox` 基于预览缩略图（`THUMB_MAX_DIM=1600`）坐标，而图片文件 `ow/oh` 是原图尺寸——进 `SlotSpec.trimBox` 前必须按 `ow/tw`、`oh/th` 比例换算到原图坐标（否则 Rust 读全分辨率原图执行裁剪时整体偏移，打印与预览不一致）；PDF/OFD 页面 `ow/oh` 即渲染位图尺寸，无需换算。裁剪走 `trim_images_batch`（`async fn` + `spawn_blocking`，Rust 内 rayon 并行，一次 IPC 返回整批 `[Option<TrimImageResult>]`，单张失败为 `null` 由前端跳过）。
 
 ### 发票识别与数据提取
 

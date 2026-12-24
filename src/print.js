@@ -186,7 +186,7 @@ function buildLayoutRequest(files, settings, pageRange, opts) {
       // PDF 直通路径用它做矢量裁切——否则矢量直通会嵌入整页原件，
       // 出现"预览裁了白边、打印没裁"。
       // 注意：图片文件 ow/oh 是原图尺寸，而 trimmedBox 基于预览缩略图
-      //（THUMB_MAX_DIM=600）坐标——须换算到原图坐标，Rust 读全分辨率原图
+      //（THUMB_MAX_DIM=1600）坐标——须换算到原图坐标，Rust 读全分辨率原图
       // 才能对齐；PDF/OFD 页面 ow/oh 即渲染位图尺寸，无需换算。
       if (fileObj.trimmedBox) {
         var tb = fileObj.trimmedBox;

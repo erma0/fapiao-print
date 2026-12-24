@@ -833,12 +833,14 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
     }
 
     // Process non-OFD files in parallel using rayon.
-    // **Optimization**: For image files, generate a small JPEG thumbnail instead of
+    // **Optimization**: For image files, generate a JPEG preview thumbnail instead of
     // sending the full base64-encoded image. A 300 DPI invoice (~3MB) would become
-    // ~4MB in base64 — the thumbnail is only ~30KB, a 100x reduction in IPC data.
+    // ~4MB in base64 — the preview thumbnail is only a few hundred KB at most.
     // The original file path is passed so Rust can read the full image for OCR/PDF.
+    // Longest side 1600px: sharp on a 1×1 A4 slot at 150%+ DPI scaling (the old
+    // 600px cap was upscaled ~2-3x and looked blurry; sidebar uses its own 180px thumb).
     // For PDF files, data_url is empty — they are rendered via render_pdf_pages.
-    const THUMB_MAX_DIM: u32 = 600; // Thumbnail max longest side in pixels
+    const THUMB_MAX_DIM: u32 = 1600; // Preview thumbnail max longest side in pixels
 
     let parallel_results: Vec<FileData> = non_ofd_paths
         .par_iter()
@@ -888,7 +890,7 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                         let scale = THUMB_MAX_DIM as f32 / longest as f32;
                         let new_w = (ow as f32 * scale).round() as u32;
                         let new_h = (oh as f32 * scale).round() as u32;
-                        img.resize_exact(new_w, new_h, image::imageops::FilterType::Triangle)
+                        img.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3)
                     } else {
                         img
                     };
@@ -930,13 +932,14 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
 const SIDEBAR_THUMB_MAX_DIM: u32 = 180;
 /// 预览图最长边像素上限（防止超大物理页面按 150DPI 渲染出超大图）
 const PREVIEW_MAX_LONG_SIDE: u32 = 2200;
+/// 预览/缩略图 JPEG 质量（默认 75 的块效应在 1600px 预览图上肉眼可见）
+const THUMB_JPEG_QUALITY: u8 = 85;
 
 /// Encode an image as JPEG thumbnail, returns data URL on success.
 fn encode_thumbnail_jpeg(img: &image::DynamicImage) -> Option<String> {
     use base64::Engine;
-    let mut buf = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut buf, image::ImageFormat::Jpeg).ok()?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
+    let buf = encode_jpeg_with_quality(img, THUMB_JPEG_QUALITY).ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(buf);
     Some(format!("data:image/jpeg;base64,{}", b64))
 }
 
@@ -949,7 +952,7 @@ fn encode_thumbnail_jpeg_max(img: &image::DynamicImage, max_dim: u32) -> Option<
     let scale = max_dim as f32 / longest as f32;
     let nw = ((img.width() as f32 * scale).round() as u32).max(1);
     let nh = ((img.height() as f32 * scale).round() as u32).max(1);
-    encode_thumbnail_jpeg(&img.resize_exact(nw, nh, image::imageops::FilterType::Triangle))
+    encode_thumbnail_jpeg(&img.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3))
 }
 
 /// Encode an image as PNG thumbnail, returns data URL on success.
