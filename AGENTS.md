@@ -4,7 +4,7 @@
 
 ## 项目概览
 
-- **版本**: v2.7.2（数据源 `package.json`，`npm run bump` 同步到 Cargo.toml + tauri.conf.json；`Cargo.lock` 的 `ticketchan` 包版本行需手动同步）
+- **版本**: v2.7.3（数据源 `package.json`，`npm run bump` 同步到 Cargo.toml + tauri.conf.json；`Cargo.lock` 的 `ticketchan` 包版本行需手动同步）
 - **技术栈**: Tauri 2.x (Rust) + 原生 HTML/CSS/JS（无框架、无打包）
 - **双版本**: 轻量版 / OCR 版（PP-OCRv6）；Cargo.toml 定义 `ocr` feature，`lib.rs` 按 `#[cfg(feature = "ocr")]` 条件注册命令，OCR 构建用 `tauri.ocr.conf.json` 叠加配置（仅追加 bundle.resources）
 - **目录结构**:
@@ -45,7 +45,7 @@ S.files[] — fileObj { previewUrl, ow/oh, rotation, slotScale/Offset, checked, 
   ▼
 print.js buildLayoutRequest() — files 去重 specs + pages 槽位矩阵 + settings
   ▼
-Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 printpdf 管道
+Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 300 DPI 光栅化（同一管道）
   ▼
 四种打印模式输出（PDF阅读器 / 弹窗确认 / PDFium / SumatraPDF）
 ```
@@ -58,25 +58,23 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 printpdf
 
 ## 核心机制
 
-### PDF 生成双管道
+### PDF 生成管道（单一版式管线）
 
-入口 `generate_pdf_from_layout()`：首选 **lopdf 直通管道**（矢量无损）→ 任何错误自动回退 **printpdf 渲染管道**。
+入口 `generate_pdf_from_layout()`：首选 **lopdf 直通管道**（矢量无损）→ 任何错误自动回退 **300 DPI 光栅化**：PDF 页用 WinRT（失败回退 PDFium）渲染为位图后清掉 `pdf_path`，作为普通图片再走同一条 lopdf 管道（已移除 printpdf 第二套排版实现）。回退与主路径共享全部版式/叠加逻辑。
 
 **lopdf 直通** `generate_pdf_passthrough()`：
 
-- PDF 页面 → `extract_page_as_form_xobject()` 提取为 Form XObject（矢量保真），标注（印章/签章）从 `/Annots` 经 `/AP /N` 烘焙进内容流（跳过隐藏标注；后缀 `Q` 必须先于标注绘制命令）
+- PDF 页面 → `extract_page_as_form_xobject()` 提取为 Form XObject（矢量保真），标注（印章/签章）从 `/Annots` 经 `/AP /N` 烘焙进内容流（跳过隐藏标注；后缀 `Q` 必须先于标注绘制命令）。注标要兼容真实签章 PDF 的合法写法：`/Annots` 可为直接数组、间接引用或单字典（元素可为内联字典）；`/AP /N` 可为流或外观状态字典（按 `/AS` 取，无 `/AS` 时优先内容非空的流，避开 Off 空流）；`/Rect`、`/BBox`、`/Matrix` 数组及其元素可为间接引用；注标缺属性时沿 `/Parent`（AcroForm 字段/控件拆分）找；外观 `/Matrix` 按 PDF 12.5.5 先把 BBox 变换后再映射到 `Rect`（直接用未变换 BBox 算缩放会翻转/偏移）
 - 图片/OFD → `image_to_lopdf_xobject()` 编码为 JPEG DCTDecode Image XObject；旋转烘焙进像素（`RENDER_DPI=300` 换算 pt）
 - 图片 XObject 的 `/ColorSpace` 由 `build_lopdf_jpeg_xobject()` 按 JPEG SOF 段的真实分量数决定（灰度=`DeviceGray`），**禁止调用方硬编码**——错声明会让 PDFium 按 3 字节/像素解读，画面横向三连 + 彩色重影（issue #66）
 - 源 PDF `/Rotate` 属性烘焙进内容流前缀（PDF spec：显示时顺时针旋转），90=`[0 -1 1 0 0 w]`、180=`[-1 0 0 -1 w h]`、270=`[0 1 -1 0 h 0]`
 - 页面组装：`build_nup_content_stream()` 按 slot 计算 cm 矩阵 + `q re W n` 槽位裁剪 + Do；页脚/编号/水印为 PNG Image XObject 叠加
-
-**printpdf 回退** `build_page_ops()`：
-
-- `get_cached_xobj()` 按 `(file_idx, rotation)` 缓存 XObject；Decoded 图片像素级烘焙旋转；JpegPassthrough 仅 0°/180° 直通（180° 用 PDF 层 `rotate_op` 补转，**仅限 JpegPassthrough**——Decoded 已烘焙，再转会双重旋转抵消）
+- 缓存：`form_xobj_cache` / `image_xobj_cache` 按 (源 PDF 页 + 裁剪) / (file_idx + 归一化旋转) 跨页与多份副本复用同一 XObject；水印整份 PDF 只渲染/压缩一次；最终 `save_to(BufWriter<File>)` 流式写盘
+- `decode_images()` 跳过 `pdf_path.is_some()` 的 PDF 页；`buildLayoutRequest()` 里 pdf-page 的 `dataUrl` 为空，`_specKeys` 只留前端使用、`toIpcRequest()` 只下发 `files/pages/settings`
 
 **老打印机兼容模式**（`settings.compat_flat`，issue #46，默认关）：
 
-- 生成完成后 `apply_compat_flat()` 把整份 PDF **逐页栅格化**（原地覆写）：PDFium 白底渲染 300dpi（`COMPAT_FLAT_DPI`，含标注/签章）→ PNG dataURL → JPEG → 重建 PDF 1.4 + **经典 xref 表**、每页一个 Image XObject 的纯位图 PDF
+- 生成完成后 `apply_compat_flat()` 把整份 PDF **逐页栅格化**（原地覆写）：PDFium 白底渲染 300dpi（`COMPAT_FLAT_DPI`，含标注/签章）→ 直接 RGB→JPEG（`render_pdf_pages_stream` 逐页回调，不经 PNG/base64）→ 重建 PDF 1.4 + **经典 xref 表**、每页一个 Image XObject 的纯位图 PDF
 - 目的：消除 SMask 透明、嵌入字体、对象流/交叉引用流——只认图元的老 RIP / 老打印机驱动不再丢字丢章，等效「Ghostscript 重写为 PDF 1.3」；代价是失去矢量锐度、文件变大，故只在设置里显式开启
 - 打印与「保存为 PDF」共用生成链，开启后一并生效；`compatFlat` 属**内容参数**，留在 `print.js` 缓存比较内（切换即失效缓存，勿加入 `_cacheExclude`）
 - 依赖 PDFium 组件（与静默打印同一个 DLL），未下载时返回可读错误
@@ -116,6 +114,7 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 printpdf
 - **Rust lopdf**：图片走像素烘焙 + `adjustment.rotation=0`；PDF 页面走 cm 矩阵（rotation 保留），两路径语义等价
 - **web**（pdf-lib）：`drawImage/drawPage` 的 rotate 绕 **(x,y) 锚点**（未旋转盒左下角）且正角度为逆时针——须传 `degrees(-rot)` 并换算锚点 `(cx,cy) - R·(w/2,h/2)`；水印角度同样取负
 - **验证方法**：红色象限测试源 + WinRT `render_pdf_pages` 渲染输出找红色质心，断言落点象限
+- **全局旋转默认「自动适配」**：`globalRotation='auto'` 即「槽位横竖 ≠ 图片横竖（`getObjDims`）则转 90°」（等价 A4 打印的自动转向），预览 `getRotation` / 打印 `getEffectiveRotation` / HTML 兑底三处镜像；默认值两处同步——`index.html` 的 `auto` 选项 `selected`、`resetSettings` 写 `'auto'`；`loadSettings` 只在已保存值存在时恢复，老用户配置不受默认值变更影响；相纸模式开启时仍强制 `'0'`
 
 ### 预览与版面交互
 
@@ -125,7 +124,7 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 printpdf
 - **每页 slot 数一律走 `getPerPage(s)`**（报销单单列分段 vs 网格 cols×rows），禁止直接写 `cols * rows`
 - 页脚边距模型：footerMargin 是纸底额外独立空间，不影响 slot 边距
 
-**报销单分段模式**（`S.feat.reimburse`，默认段高 120mm）：单列 N 段（N=⌊paperH÷seg⌋），mt/mb 为段内安全边距，裁切线在 k×seg 绝对位置强制绘制（不经 cutline 开关）；发票**纵向贴段顶、水平对齐可配**（`reimburseAlign`：靠左 / 居中 / 靠右，默认靠左）——JS `renderPage`、Rust `build_nup_content_stream`/`build_page_ops`（统一走 `reimburse_align_offset()`）、`setSlotAlignment` 基准三处同步；rows/cols/gap/footerMargin 扣除均忽略（UI 置灰 `syncReimburseUI()`），关闭后网格布局原样恢复。
+**报销单分段模式**（`S.feat.reimburse`，默认段高 120mm）：单列 N 段（N=⌊paperH÷seg⌋），mt/mb 为段内安全边距，裁切线在 k×seg 绝对位置强制绘制（不经 cutline 开关）；发票**纵向贴段顶、水平对齐可配**（`reimburseAlign`：靠左 / 居中 / 靠右，默认靠左）——JS `renderPage`、Rust `build_nup_content_stream`（统一走 `reimburse_align_offset()`）、`setSlotAlignment` 基准三处同步；rows/cols/gap/footerMargin 扣除均忽略（UI 置灰 `syncReimburseUI()`），关闭后网格布局原样恢复。
 
 **粘贴单模式**（`S.feat.pasteMode`，v2.6.6）：表单式整页版式，票据只排在装订线上方、签字栏下方；**与报销单分段互斥**（开启互关，`enablePasteMode`/`enableReimburse` 同步 UI）。独立边距（`pasteTop/Bottom/Left/Right`，默认上 20.8mm 装订区 / 下·左·右 4.1mm）+ 装订线（`pasteBindLine` 开关 + `pasteBindText` 文字 + `pasteBindSize` 字号）+ 右下角签字栏（`pasteShowSig` + `pasteSigCols` 列名 / `pasteSigWidth` 宽 / `pasteSigRowH` 表头行高 / `pasteSigBodyH` 填写行高 / `pasteSigGap` 区间距），签字栏留空打印后手写；粘贴单下页码/日期/自定义页脚停用（`getSettings()` 中置空）；Rust `calculate_layout_mm` 与 JS 解析规则逐字对应（预览/PDF 同源）；`applyPastePreset()` 一键恢复标准边距，`resetSettings` 的 `layoutOnly` 分支须同步粘贴单 UI。
 
@@ -160,7 +159,7 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 printpdf
 
 ### 文件加载与列表管理
 
-**批量加载** `processFilesIncremental`：`open_invoice_files({paths})` 一次 IPC 读全部 → `Promise.all` 并行渲染 → `setInterval` 定时批量刷 DOM + toast 100ms 防抖。图片缩略图带 EXIF 烘焙与原始尺寸（`origW/origH`）；预览 PDF 用 `PDF_PREVIEW_DPI=150` + JPEG（`useJpeg:true`），打印/保存独立走 300 DPI 矢量管道互不影响。
+**批量加载** `processFilesIncremental`：`open_invoice_files({paths})` 一次 IPC 读全部 → `Promise.all` 并行渲染 → `setInterval` 定时批量刷 DOM + toast 100ms 防抖。图片缩略图带 EXIF 烘焙与原始尺寸（`origW/origH`），预览缩略图长边上限 `THUMB_MAX_DIM=1600`（Lanczos3 + JPEG q85）；预览 PDF 用 `PDF_PREVIEW_DPI=150`，WinRT 直接输出 JPEG（不再 PNG 中转），长边限 2200px 并回填有效 `renderDpi`；每页同时返回 `thumbDataUrl`（≤180px），侧栏列表优先用 `f.thumbUrl || f.previewUrl`；打印/保存独立走 300 DPI 矢量管道互不影响。滑块 `oninput` 经 `schedulePreview()` 按帧合并重绘；`showApp()` 单次执行。
 
 **PDF 渲染双引擎**：首选 WinRT（`render_pdf_pages`，`check_winrt_pdf_available()` 启动检测）→ 失败回退 PDFium（`render_pdf_pages_pdfium`）。
 
@@ -176,13 +175,13 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 printpdf
 
 **文件列表记忆**（可选 `S.feat.fileListMemory`）：启动 `restoreFiles()` 批量恢复路径，`check_path_exists` 校验；`_isRestoringFiles` 阻止恢复期触发 OCR。启动期三层保存锁：`_restoringSettings`（loadSettings 后 1s 内禁止回写，防空 DOM 快照）、`_restoringFileList`（restoreFiles 全程禁止落盘，防残缺 `S.files` 覆盖 `filePaths`）、`_restoreSavePending`（被拦截的保存待恢复完成后补一次）；`slotAdj` / `notes` / `printed` 另以内存 Map 打底。
 
-**重复发票识别**：`getDupKey()` 按发票号（`no:`）或 销售方+金额+日期（`sum:` 疑似）生成 key 标记 `_dup`。**安全边界**：自动删除只信任 `no:` key，`sum:` 一律跳过（同日同销售方同金额的真发票会被误判，仅标记交人工核对）；「重复」筛选会覆盖原有勾选（toast 明示）。
+**重复发票识别**：`getDupKey()` 按发票号（`no:`）或 销售方+金额+日期（`sum:` 疑似）生成逻辑票级 key；另按文件内容 SHA-256（`_fileHash`，Rust `read_invoice_files` 顺带计算 → `FileData.hash`）做字节级判重（issue #73），不依赖识别结果，同一份 PDF 拆出的多页按文件实体只算一个（`getFileEntityId` = 批次 key）。`updateDuplicateMarks()` 统一算出 `_dup`（是否重复）、`_dupDrop`（可靠重复且非首份，供删除/勾选）、`_dupSuspect`（`sum:` 疑似非首份）。**安全边界**：自动删除只信任 `no:` 与文件哈希两类可靠重复，`sum:` 一律跳过（同日同销售方同金额的真发票会被误判，仅标记交人工核对）；「重复」筛选会覆盖原有勾选（toast 明示）。
 
 **图片文本增强**（`toggleTextEnhance`，纯本地）：Rust `enhance_image()` 读原图全分辨率 → EXIF 烘焙 → 直方图 1%/99% 色阶拉伸 + gamma 1.4 + USM 锐化 → JPEG q92；同一 LUT 应用 RGB 三通道（红章保色），退化图恒等映射防噪点放大。`f._enhanced` + 备份可还原；打印链路走 dataUrl 分支（去重 key 改用 previewUrl）；限图片文件且有 `_filePath`（web 未移植）。**核心 `enhance_rgb_inplace()` 与打印自动增强共用（单一真源）**，`normalize_for_jpeg()` 统一 16 位/32F 高精度图。
 
 **清晰度体检与打印自动增强**（v2.6.6，issue #39）：`audit_clarity`（`async fn` + `spawn_blocking`）只读文件头毫秒级算每张发票折算打印 DPI（矢量电子发票 `kind='vector'` 与分辨率无关刻意不参与），低于阈值前端打 `clarity-badge` ⚠ 徽章；`S.feat.autoEnhance` 开启后打印/保存时对**全部图片源**自动增强（v2.6.13 按用户反馈调整：原先按 DPI 阈值筛选是**有意设计**、阈值亦可自定义，现改为一律增强，`enhanceMinDpi` 仅作体检 ⚠ 徽章阈值），读原图全分辨率、预览缩略图永不作增强源。
 
-**白边裁剪坐标换算**（v2.6.6，issue #38）：`trimmedBox` 基于预览缩略图（`THUMB_MAX_DIM=600`）坐标，而图片文件 `ow/oh` 是原图尺寸——进 `SlotSpec.trimBox` 前必须按 `ow/tw`、`oh/th` 比例换算到原图坐标（否则 Rust 读全分辨率原图执行裁剪时整体偏移，打印与预览不一致）；PDF/OFD 页面 `ow/oh` 即渲染位图尺寸，无需换算。裁剪走 `trim_images_batch`（`async fn` + `spawn_blocking`，Rust 内 rayon 并行，一次 IPC 返回整批 `[Option<TrimImageResult>]`，单张失败为 `null` 由前端跳过）。
+**白边裁剪坐标换算**（v2.6.6，issue #38）：`trimmedBox` 基于预览缩略图（`THUMB_MAX_DIM=1600`）坐标，而图片文件 `ow/oh` 是原图尺寸——进 `SlotSpec.trimBox` 前必须按 `ow/tw`、`oh/th` 比例换算到原图坐标（否则 Rust 读全分辨率原图执行裁剪时整体偏移，打印与预览不一致）；PDF/OFD 页面 `ow/oh` 即渲染位图尺寸，无需换算。裁剪走 `trim_images_batch`（`async fn` + `spawn_blocking`，Rust 内 rayon 并行，一次 IPC 返回整批 `[Option<TrimImageResult>]`，单张失败为 `null` 由前端跳过）。
 
 ### 发票识别与数据提取
 
@@ -221,7 +220,7 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 printpdf
 
 **文件命令**（均为 `async fn` + `spawn_blocking`）：`copy_file`、`rename_file`（同盘原子 rename，跨盘 copy+delete）。
 
-**诊断导出**（右键菜单「📤 导出诊断信息」，issue #47 配套）：`diagnostics.rs` 的 `export_diagnostics` 生成「脱敏结构报告」供用户直接贴进 issue——用于替代「截图猜 + 反复要样本」。硬约束：**任何用户原文不得出现**——文本经 `invoice_engine::sanitize_text`（汉字→汉 / 数字→9 / 字母→A / 空格→·，标点保留、长度与字符类型序列完整）、文件名脱敏（去目录、保留扩展名）；结构数据原样（OFD 的 TextObject/ΔX/ΔY 数组、PDF 词级坐标、XML 字段有无、图片尺寸）。前端 `buildDiagSummary` 只允许布尔/枚举等固定词汇（该部分不脱敏）；报告 512KB 截断（按 char 边界）；报告头部含版本/构建/导出时间（时间由前端格式化传入）。
+**诊断导出**（右键菜单「📤 导出诊断信息」，issue #47 配套）：`diagnostics.rs` 的 `export_diagnostics` 生成「脱敏结构报告」供用户直接贴进 issue——用于替代「截图猜 + 反复要样本」。硬约束：**任何用户原文不得出现**——文本经 `invoice_engine::sanitize_text`（汉字→汉 / 数字→9 / 字母→A / 空格→·，标点保留、长度与字符类型序列完整）、文件名脱敏（去目录、保留扩展名）；结构数据原样（OFD 的 TextObject/ΔX/ΔY 数组、PDF 词级坐标与页面注标结构〔/Annots 形态、/AP /N 是流还是状态字典、Rect/BBox/Matrix、Group/SMask/资源键、固定词汇的子类型与脱敏状态名〕、XML 字段有无、图片尺寸）。前端 `buildDiagSummary` 只允许布尔/枚举等固定词汇（该部分不脱敏）；报告 512KB 截断（按 char 边界）；报告头部含版本/构建/导出时间（时间由前端格式化传入）。
 
 ### 设置持久化与更新检查
 
@@ -287,7 +286,7 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 printpdf
 - **批量文字提取**：多 PDF 必须按 pdfPath 分组调 `extract_pdf_texts`；返回 `HashMap<u32, PdfTextResult>` keyed by pageIdx，前端按 `r._pdfPageIdx` 取结果
 - **旋转方向**：全链路约定见「旋转与适配语义」小节——最易错点是 PDF 矩阵方向与 CSS 相反、pdf-lib 绕锚点旋转
 - **ureq 的 TLS 后端必须显式注入**（v2.6.4 线上事故，issue #37①）：`features = ["native-tls"]` 只是让 native-tls 适配器可用，**不会**成为默认 TLS 后端。未启用 `tls`(rustls) feature 时 `default_tls_config()` 返回一个直接报错的桩，于是**全部 https 请求**都以 `cannot make HTTPS request because no TLS backend is configured` 失败（更新检查、PDFium / SumatraPDF 下载同时报废）。所有 http 请求一律经 `build_http_agent()` 建 agent，不要裸建 `ureq::AgentBuilder`
-- **新建 lopdf 文档必须显式设经典 xref 表**（issue #46）：`Document::new()` / `with_version()` 的 `reference_table.cross_reference_type` 默认是 `CrossReferenceStream`（PDF 1.5 特性），而 `save_to()` 会照此写出——文件头声明 1.4 却在用 1.5 结构，只认经典 `xref` 表的老 RIP / 老打印机驱动解析不了整个文件（丢元素甚至空白页）。直通管道已强制 `lopdf::xref::XrefType::CrossReferenceTable`；printpdf 回退管道自身就写 1.3 + xref 表（printpdf 0.9 `serialize.rs`），两条管道需保持一致
+- **新建 lopdf 文档必须显式设经典 xref 表**（issue #46）：`Document::new()` / `with_version()` 的 `reference_table.cross_reference_type` 默认是 `CrossReferenceStream`（PDF 1.5 特性），而 `save_to()` 会照此写出——文件头声明 1.4 却在用 1.5 结构，只认经典 `xref` 表的老 RIP / 老打印机驱动解析不了整个文件（丢元素甚至空白页）。直通/光栅回退与兼容模式均强制 `lopdf::xref::XrefType::CrossReferenceTable`
 
 ## 硬性规则速查
 
@@ -299,7 +298,7 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 printpdf
 4. 顶层变量用 `var`；被 `loadSettings()` 恢复的变量声明必须在调用点之前
 5. `defaultQuickLayouts()` 取深拷贝；空列表按 `Array.isArray` 恢复；不迁移旧默认布局
 6. 占位（`_placeholder`）只占槽位：打印/统计/汇总/重命名/OCR 全部排除
-7. 自动去重只删 `no:` key，`sum:` 仅标记
+7. 自动去重只删可靠重复（`no:` 发票号 / 文件内容哈希 `_fileHash`），`sum:` 仅标记
 8. 类型/格式筛选切换后必须重算勾选集合（`selectFilteredOnly()` / `applyFilterSelection()`）
 9. `deepEqual` 缓存比较排除纯打印机参数（printerName/copies/duplex/collate）；双面 + 逐份**需要插页时**会改 `pages`，此时缓存自然失效重生成，勿为「缓存稳定」把插页挪到 Rust 端
 10. 桌面/web 双分支：识别（ocr.js ↔ js/pdf-text.js）与预览布局（layout.js ↔ js/layout.js）逻辑保持一致，同步时机为 **桌面端 release 前**，日常修复不必即时同步

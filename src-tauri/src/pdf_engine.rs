@@ -46,6 +46,93 @@ impl Drop for ComGuard {
     }
 }
 
+/// WinRT StorageFile 只认 Windows 原生反斜杠路径。
+#[cfg(target_os = "windows")]
+fn winrt_path_hstring(pdf_path: &str) -> windows::core::HSTRING {
+    windows::core::HSTRING::from(pdf_path.replace('/', "\\").as_str())
+}
+
+/// 在单次 COM 初始化/文档加载内执行 WinRT PDF 操作（调用方保证同一线程）。
+#[cfg(target_os = "windows")]
+fn with_winrt_pdf_doc<T, F>(pdf_path: &str, f: F) -> Result<T, String>
+where
+    F: FnOnce(&windows::Data::Pdf::PdfDocument, u32) -> Result<T, String>,
+{
+    use windows::Data::Pdf::PdfDocument;
+    use windows::Storage::StorageFile;
+
+    let _com = ComGuard::init();
+    let path_h = winrt_path_hstring(pdf_path);
+    let file = StorageFile::GetFileFromPathAsync(&path_h)
+        .map_err(|e| format!("创建异步操作失败: {}", e))?
+        .get()
+        .map_err(|e| format!("加载文件失败: {}", e))?;
+    let doc = PdfDocument::LoadFromFileAsync(&file)
+        .map_err(|e| format!("创建异步操作失败: {}", e))?
+        .get()
+        .map_err(|e| format!("加载PDF失败: {}（文件可能受密码保护）", e))?;
+    let page_count = doc.PageCount().map_err(|e| format!("获取页数失败: {}", e))?;
+    let result = f(&doc, page_count);
+    drop(doc);
+    drop(file);
+    result
+}
+
+/// 渲染 WinRT PDF 单页到 PNG 字节，dims 回调按页面显示尺寸（96 DPI 基准）计算目标像素。
+#[cfg(target_os = "windows")]
+fn render_winrt_page_png<F>(
+    doc: &windows::Data::Pdf::PdfDocument,
+    page_index: u32,
+    dims: F,
+) -> Result<(Vec<u8>, u32, u32), String>
+where
+    F: FnOnce(f32, f32) -> Result<(u32, u32), String>,
+{
+    use windows::Data::Pdf::PdfPageRenderOptions;
+    use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return Err("应用正在关闭，渲染已中止".to_string());
+    }
+    let page = doc.GetPage(page_index).map_err(|e| format!("获取第{}页失败: {}", page_index + 1, e))?;
+    let size = page.Size().map_err(|e| format!("获取第{}页尺寸失败: {}", page_index + 1, e))?;
+    let (dest_w, dest_h) = dims(size.Width, size.Height)?;
+    if dest_w == 0 || dest_h == 0 {
+        return Err(format!("第{}页渲染尺寸无效", page_index + 1));
+    }
+
+    let options = PdfPageRenderOptions::new().map_err(|e| format!("创建渲染选项失败: {}", e))?;
+    options.SetDestinationWidth(dest_w).map_err(|e| format!("设置宽度失败: {}", e))?;
+    options.SetDestinationHeight(dest_h).map_err(|e| format!("设置高度失败: {}", e))?;
+    let stream = InMemoryRandomAccessStream::new().map_err(|e| format!("创建流失败: {}", e))?;
+
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return Err("应用正在关闭，渲染已中止".to_string());
+    }
+    page.RenderWithOptionsToStreamAsync(&stream, &options)
+        .map_err(|e| format!("创建渲染操作失败: {}", e))?
+        .get()
+        .map_err(|e| format!("渲染第{}页失败: {}", page_index + 1, e))?;
+
+    let stream_size = stream.Size().map_err(|e| format!("获取流大小失败: {}", e))? as u32;
+    stream.Seek(0).map_err(|e| format!("Seek失败: {}", e))?;
+    let reader = DataReader::CreateDataReader(&stream)
+        .map_err(|e| format!("创建DataReader失败: {}", e))?;
+    reader.LoadAsync(stream_size)
+        .map_err(|e| format!("创建LoadAsync操作失败: {}", e))?
+        .get()
+        .map_err(|e| format!("加载第{}页数据失败: {}", page_index + 1, e))?;
+    let mut data = vec![0u8; stream_size as usize];
+    reader.ReadBytes(&mut data)
+        .map_err(|e| format!("读取第{}页字节失败: {}", page_index + 1, e))?;
+
+    drop(reader);
+    stream.Close().ok();
+    drop(stream);
+    drop(page);
+    Ok((data, dest_w, dest_h))
+}
+
 // =====================================================
 // JPEG Passthrough Utilities
 // =====================================================
@@ -122,7 +209,7 @@ enum ImageSource {
     Decoded(image::DynamicImage),
     /// JPEG passthrough: raw JPEG bytes with known dimensions and color space.
     /// Preserved from read step to avoid re-reading from disk.
-    /// At PDF generation time, always decoded → raw pixels → FlateDecode (lossless).
+    /// At PDF generation time: 0° 且无裁剪时直接嵌入原 JPEG 字节；否则解码后按裁剪/旋转结果重编码。
     #[allow(dead_code)]
     JpegPassthrough {
         raw_bytes: Vec<u8>,
@@ -220,7 +307,7 @@ pub struct FileData {
     pub size: u64,
     /// Base64-encoded preview image (data URL format).
     /// For image files: a JPEG thumbnail (max 600px longest side) for fast IPC.
-    /// For PDF files: empty (rendered via render_and_ocr_pdf command).
+    /// For PDF files: empty (rendered via render_pdf_pages command).
     /// For OFD files: the extracted page image (no thumbnail — already small).
     pub data_url: String,
     /// Original file path on disk.
@@ -237,6 +324,35 @@ pub struct FileData {
     /// Original image height in pixels (before thumbnail downscaling).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orig_h: Option<u32>,
+    /// 侧栏列表用小缩略图（data URL，最长边约 180px）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thumb_url: String,
+    /// 文件内容 SHA-256（小写十六进制）。用于「同一文件副本」的字节级去重（issue #73）：
+    /// 不依赖 OCR / 文字层能否识别出发票号，文件改名或散落在不同目录仍能命中。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash: String,
+}
+
+/// 流式计算文件内容 SHA-256（小写十六进制）；读取失败返回空串
+fn sha256_file(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut file = match std::fs::File::open(path) { Ok(f) => f, Err(_) => return String::new() };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return String::new(),
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// 对已读入内存的文件字节计算 SHA-256（小写十六进制）
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// Rendered PDF page image
@@ -253,23 +369,9 @@ pub struct RenderedPage {
     /// Image format: "png" or "jpeg"
     #[serde(default)]
     pub format: String,
-}
-
-/// Rendered PDF page with OCR result — avoids IPC round-trip for OCR.
-/// The image is rendered and OCR'd in Rust in a single pass.
-#[cfg(feature = "ocr")]
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RenderedOcrPage {
-    pub index: u32,
-    /// Base64-encoded PNG data URL (for preview)
-    pub image_data_url: String,
-    pub width: u32,
-    pub height: u32,
-    pub render_dpi: u32,
-    /// OCR result (computed in Rust, no need to send image back for OCR)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ocr_result: Option<OcrResult>,
+    /// 侧栏列表用小缩略图（data URL，最长边约 180px）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thumb_data_url: String,
 }
 
 // =====================================================
@@ -287,7 +389,6 @@ pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Resu
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return Err("应用正在关闭".to_string());
     }
-    use windows::core::HSTRING;
     use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
     use windows::Storage::StorageFile;
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
@@ -295,7 +396,7 @@ pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Resu
 
     let _com = ComGuard::init();
 
-    let path_h = HSTRING::from(pdf_path);
+    let path_h = winrt_path_hstring(pdf_path);
 
     // Load file and document
     let file = StorageFile::GetFileFromPathAsync(&path_h)
@@ -324,16 +425,33 @@ pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Resu
         // Size is in device-independent pixels (96 DPI base)
         let size = page.Size().map_err(|e| format!("获取第{}页尺寸失败: {}", i + 1, e))?;
         
-        // For preview, use requested DPI directly without adaptive scaling
-        // Adaptive scaling is only needed for print quality output
+        // For preview, use requested DPI capped by pixel budget
+        // （大物理尺寸页面按 150DPI 会渲染出 8MP 级图片，预览无需这么大）
         let effective_dpi = dpi;
-        
         let scale = effective_dpi as f32 / 96.0;
-        let dest_w = (size.Width * scale) as u32;
-        let dest_h = (size.Height * scale) as u32;
+        let mut dest_w = (size.Width * scale) as u32;
+        let mut dest_h = (size.Height * scale) as u32;
+        let mut render_dpi = effective_dpi;
+        let longest = dest_w.max(dest_h);
+        if longest > PREVIEW_MAX_LONG_SIDE {
+            let cap_scale = PREVIEW_MAX_LONG_SIDE as f32 / longest as f32;
+            dest_w = ((dest_w as f32 * cap_scale).round() as u32).max(1);
+            dest_h = ((dest_h as f32 * cap_scale).round() as u32).max(1);
+            render_dpi = (effective_dpi as f32 * cap_scale).round().max(1.0) as u32;
+        }
 
         // Set up render options
         let options = PdfPageRenderOptions::new().map_err(|e| format!("创建渲染选项失败: {}", e))?;
+        // 预览 JPEG 直接由 WinRT 编码，省去 PNG 编码→解码→再编码 JPEG 的反复转码
+        let mut rendered_jpeg = false;
+        if use_jpeg {
+            match windows::Graphics::Imaging::BitmapEncoder::JpegEncoderId()
+                .and_then(|id| options.SetBitmapEncoderId(id))
+            {
+                Ok(()) => rendered_jpeg = true,
+                Err(e) => log::warn!("WinRT JPEG 编码器不可用，回退 PNG 转码: {}", e),
+            }
+        }
         options.SetDestinationWidth(dest_w).map_err(|e| format!("设置宽度失败: {}", e))?;
         options.SetDestinationHeight(dest_h).map_err(|e| format!("设置高度失败: {}", e))?;
 
@@ -373,28 +491,37 @@ pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Resu
         drop(page);
 
         // Encode to JPEG if requested
-        let (data_url, format) = if use_jpeg {
+        let (data_url, format, thumb_data_url) = if use_jpeg && rendered_jpeg {
+            let thumb_data_url = image::load_from_memory(&png_data)
+                .ok()
+                .and_then(|img| encode_thumbnail_jpeg_max(&img, SIDEBAR_THUMB_MAX_DIM))
+                .unwrap_or_default();
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&png_data);
+            (format!("data:image/jpeg;base64,{}", b64), "jpeg".to_string(), thumb_data_url)
+        } else if use_jpeg {
             let img = image::load_from_memory(&png_data)
                 .map_err(|e| format!("解码PNG失败: {}", e))?;
+            let thumb_data_url = encode_thumbnail_jpeg_max(&img, SIDEBAR_THUMB_MAX_DIM).unwrap_or_default();
             let mut jpeg_buf = std::io::Cursor::new(Vec::new());
             img.write_to(&mut jpeg_buf, image::ImageFormat::Jpeg)
                 .map_err(|e| format!("JPEG编码失败: {}", e))?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_buf.into_inner());
-            (format!("data:image/jpeg;base64,{}", b64), "jpeg".to_string())
+            (format!("data:image/jpeg;base64,{}", b64), "jpeg".to_string(), thumb_data_url)
         } else {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&png_data);
-            (format!("data:image/png;base64,{}", b64), "png".to_string())
+            (format!("data:image/png;base64,{}", b64), "png".to_string(), String::new())
         };
 
-        log::info!("Rendered page {} ({}x{}) @ {}dpi, format={}", i + 1, dest_w, dest_h, effective_dpi, format);
+        log::info!("Rendered page {} ({}x{}) @ {}dpi, format={}", i + 1, dest_w, dest_h, render_dpi, format);
         
         results.push(RenderedPage {
             index: i,
             image_data_url: data_url,
             width: dest_w,
             height: dest_h,
-            render_dpi: effective_dpi,
+            render_dpi,
             format,
+            thumb_data_url,
         });
     }
 
@@ -406,6 +533,34 @@ pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Resu
     // ComGuard (_com) drops here last, calling CoUninitialize()
 
     Ok(results)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn render_pdf_page_image(_pdf_path: &str, _page_index: u32, _dpi: u32) -> Result<image::DynamicImage, String> {
+    Err("PDF 光栅回退需要 Windows".to_string())
+}
+
+/// 渲染 PDF 单页为解码后的位图（直通失败时的 300 DPI 光栅回退用）。
+/// 优先 WinRT，失败回退 PDFium。
+#[cfg(target_os = "windows")]
+pub(crate) fn render_pdf_page_image(pdf_path: &str, page_index: u32, dpi: u32) -> Result<image::DynamicImage, String> {
+    let winrt = with_winrt_pdf_doc(pdf_path, |doc, page_count| {
+        if page_index >= page_count {
+            return Err(format!("PDF页面{}不存在 (文件: {})", page_index + 1, pdf_path));
+        }
+        let (png_bytes, _, _) = render_winrt_page_png(doc, page_index, |w, h| {
+            let scale = dpi as f32 / 96.0;
+            Ok(((w * scale) as u32, (h * scale) as u32))
+        })?;
+        image::load_from_memory(&png_bytes).map_err(|e| format!("解码PNG失败: {}", e))
+    });
+    match winrt {
+        Ok(img) => Ok(img),
+        Err(e) => {
+            log::warn!("WinRT 渲染 PDF 页失败: {}，回退 PDFium", e);
+            crate::pdfium_print::render_pdf_page_image(pdf_path, page_index, dpi)
+        }
+    }
 }
 
 pub(crate) fn render_pdf_pages_pdfium(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Result<Vec<RenderedPage>, String> {
@@ -420,58 +575,41 @@ pub(crate) fn render_pdf_pages_pdfium(pdf_path: &str, dpi: u32, use_jpeg: bool) 
     let pdf_bytes = std::fs::read(pdf_path)
         .map_err(|e| format!("读取PDF文件失败: {}", e))?;
 
-    let images = crate::pdfium_print::render_pdf_to_images(&pdf_bytes, dpi, None)?;
-
-    let results: Vec<RenderedPage> = images.into_iter().map(|img| {
-        // Convert PNG to JPEG if requested
-        if use_jpeg && img.image_data_url.starts_with("data:image/png;base64,") {
-            let (data_url, format) = match convert_png_data_url_to_jpeg(&img.image_data_url) {
-                Ok((url, fmt)) => (url, fmt),
-                Err(e) => {
-                    log::warn!("JPEG conversion failed, falling back to PNG: {}", e);
-                    (img.image_data_url, "png".to_string())
-                }
+    use base64::Engine;
+    let mut results = Vec::new();
+    crate::pdfium_print::render_pdf_pages_stream(
+        &pdf_bytes,
+        dpi,
+        Some(PREVIEW_MAX_LONG_SIDE),
+        None,
+        |page| {
+            let img = image::DynamicImage::ImageRgba8(page.image);
+            let (data_url, format, thumb_data_url) = if use_jpeg {
+                let thumb = encode_thumbnail_jpeg_max(&img, SIDEBAR_THUMB_MAX_DIM).unwrap_or_default();
+                let mut jpeg_buf = std::io::Cursor::new(Vec::new());
+                img.write_to(&mut jpeg_buf, image::ImageFormat::Jpeg)
+                    .map_err(|e| format!("JPEG编码失败: {}", e))?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_buf.into_inner());
+                (format!("data:image/jpeg;base64,{}", b64), "jpeg".to_string(), thumb)
+            } else {
+                let png = encode_thumbnail_png(&img)
+                    .ok_or_else(|| format!("PNG编码失败 (第 {} 页)", page.index + 1))?;
+                (png, "png".to_string(), String::new())
             };
-            RenderedPage {
-                index: img.index,
+            results.push(RenderedPage {
+                index: page.index,
                 image_data_url: data_url,
-                width: img.width,
-                height: img.height,
-                render_dpi: img.render_dpi,
+                width: page.width,
+                height: page.height,
+                render_dpi: page.dpi,
                 format,
-            }
-        } else {
-            RenderedPage {
-                index: img.index,
-                image_data_url: img.image_data_url,
-                width: img.width,
-                height: img.height,
-                render_dpi: img.render_dpi,
-                format: "png".to_string(),
-            }
-        }
-    }).collect();
+                thumb_data_url,
+            });
+            Ok(())
+        },
+    )?;
 
     Ok(results)
-}
-
-fn convert_png_data_url_to_jpeg(data_url: &str) -> Result<(String, String), String> {
-    use base64::Engine;
-    if !data_url.starts_with("data:image/png;base64,") {
-        return Err("Not a PNG data URL".to_string());
-    }
-    let base64_data = data_url.strip_prefix("data:image/png;base64,").ok_or("Invalid data URL")?;
-    let png_data = base64::engine::general_purpose::STANDARD.decode(base64_data)
-        .map_err(|e| format!("Base64 decode failed: {}", e))?;
-    
-    let img = image::load_from_memory(&png_data)
-        .map_err(|e| format!("Image decode failed: {}", e))?;
-    let mut jpeg_buf = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut jpeg_buf, image::ImageFormat::Jpeg)
-        .map_err(|e| format!("JPEG encode failed: {}", e))?;
-    
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_buf.into_inner());
-    Ok((format!("data:image/jpeg;base64,{}", b64), "jpeg".to_string()))
 }
 
 pub(crate) fn check_winrt_pdf_available() -> bool {
@@ -525,7 +663,6 @@ pub(crate) fn ocr_pdf_page(pdf_path: &str, page_index: u32, dpi: Option<u32>, oc
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return Err("应用正在关闭".to_string());
     }
-    use windows::core::HSTRING;
     use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
     use windows::Storage::StorageFile;
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
@@ -535,7 +672,7 @@ pub(crate) fn ocr_pdf_page(pdf_path: &str, page_index: u32, dpi: Option<u32>, oc
     // OCR 目标像素本身已封顶（≤2800），1200 DPI 只约束极小页面被放大到夸张尺寸，
     // 不会压缩 A4 在标准(1920)/精确(2800)档拿到的目标像素。调用方传了 dpi 才按小的来。
     let max_dpi = dpi.unwrap_or(1200);
-    let path_h = HSTRING::from(pdf_path);
+    let path_h = winrt_path_hstring(pdf_path);
 
     let file = StorageFile::GetFileFromPathAsync(&path_h)
         .map_err(|e| format!("创建异步操作失败: {}", e))?
@@ -626,247 +763,6 @@ pub(crate) fn ocr_pdf_page(pdf_path: &str, page_index: u32, dpi: Option<u32>, oc
     run_ocr_on_image(img, max_dim)
 }
 
-/// Render PDF pages and run OCR in one pass — avoids the IPC round-trip
-/// where the frontend sends the rendered dataUrl back to Rust for OCR.
-/// The image is decoded from PNG bytes ONCE, OCR'd, then base64-encoded for preview.
-#[cfg(all(target_os = "windows", feature = "ocr"))]
-pub(crate) fn render_and_ocr_pdf(pdf_path: &str, dpi: u32, ocr_precision: Option<&str>) -> Result<Vec<RenderedOcrPage>, String> {
-    if SHUTTING_DOWN.load(Ordering::SeqCst) {
-        return Err("应用正在关闭".to_string());
-    }
-    use windows::core::HSTRING;
-    use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
-    use windows::Storage::StorageFile;
-    use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
-    use base64::Engine;
-    use std::time::Instant;
-
-    let _com = ComGuard::init();
-
-    let max_dim = ocr_max_dim_for_precision(ocr_precision.unwrap_or("standard"));
-
-    let path_h = HSTRING::from(pdf_path);
-
-    let file = StorageFile::GetFileFromPathAsync(&path_h)
-        .map_err(|e| format!("创建异步操作失败: {}", e))?
-        .get()
-        .map_err(|e| format!("加载文件失败: {}", e))?;
-
-    let doc = PdfDocument::LoadFromFileAsync(&file)
-        .map_err(|e| format!("创建异步操作失败: {}", e))?
-        .get()
-        .map_err(|e| format!("加载PDF失败: {}（文件可能受密码保护）", e))?;
-
-    let page_count = doc.PageCount().map_err(|e| format!("获取页数失败: {}", e))?;
-    log::info!("WinRT PDF render+OCR: {} pages, dpi={}", page_count, dpi);
-
-    let mut results = Vec::new();
-
-    for i in 0..page_count {
-        if SHUTTING_DOWN.load(Ordering::SeqCst) {
-            return Err("应用正在关闭，渲染已中止".to_string());
-        }
-        let page = doc.GetPage(i).map_err(|e| format!("获取第{}页失败: {}", i + 1, e))?;
-
-        let size = page.Size().map_err(|e| format!("获取第{}页尺寸失败: {}", i + 1, e))?;
-
-        // Adaptive DPI (same logic as render_pdf_pages)
-        let min_render_px: u32 = 3508;
-        let longest_side = size.Width.max(size.Height) as u32;
-        let base_pixels = longest_side * dpi / 96;
-        let effective_dpi = if base_pixels >= min_render_px {
-            dpi
-        } else {
-            let needed = (min_render_px as f32 * 96.0 / longest_side as f32).ceil() as u32;
-            dpi.max(needed).min(1200)
-        };
-
-        let scale = effective_dpi as f32 / 96.0;
-        let dest_w = (size.Width * scale) as u32;
-        let dest_h = (size.Height * scale) as u32;
-
-        let options = PdfPageRenderOptions::new().map_err(|e| format!("创建渲染选项失败: {}", e))?;
-        options.SetDestinationWidth(dest_w).map_err(|e| format!("设置宽度失败: {}", e))?;
-        options.SetDestinationHeight(dest_h).map_err(|e| format!("设置高度失败: {}", e))?;
-
-        let stream = InMemoryRandomAccessStream::new().map_err(|e| format!("创建流失败: {}", e))?;
-
-        if SHUTTING_DOWN.load(Ordering::SeqCst) {
-            return Err("应用正在关闭，渲染已中止".to_string());
-        }
-
-        page.RenderWithOptionsToStreamAsync(&stream, &options)
-            .map_err(|e| format!("创建渲染操作失败: {}", e))?
-            .get()
-            .map_err(|e| format!("渲染第{}页失败: {}", i + 1, e))?;
-
-        let stream_size = stream.Size().map_err(|e| format!("获取流大小失败: {}", e))? as u32;
-        stream.Seek(0).map_err(|e| format!("Seek失败: {}", e))?;
-
-        let reader = DataReader::CreateDataReader(&stream)
-            .map_err(|e| format!("创建DataReader失败: {}", e))?;
-
-        reader.LoadAsync(stream_size)
-            .map_err(|e| format!("创建LoadAsync操作失败: {}", e))?
-            .get()
-            .map_err(|e| format!("加载第{}页数据失败: {}", i + 1, e))?;
-
-        let mut data = vec![0u8; stream_size as usize];
-        reader.ReadBytes(&mut data)
-            .map_err(|e| format!("读取第{}页字节失败: {}", i + 1, e))?;
-
-        // Release per-page COM objects
-        drop(reader);
-        stream.Close().ok();
-        drop(stream);
-        drop(page);
-
-        // === OCR on raw PNG bytes (no base64 round-trip!) ===
-        let t_ocr_start = Instant::now();
-        let ocr_result = if !SHUTTING_DOWN.load(Ordering::SeqCst) {
-            // Decode image once for OCR
-            match image::load_from_memory(&data) {
-                Ok(img) => {
-                    let orig_w = img.width();
-                    let orig_h = img.height();
-                    let longest = orig_w.max(orig_h);
-
-                    let ocr_img = if longest > max_dim {
-                        let rscale = max_dim as f32 / longest as f32;
-                        let nw = (orig_w as f32 * rscale).round() as u32;
-                        let nh = (orig_h as f32 * rscale).round() as u32;
-                        img.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3)
-                    } else {
-                        img
-                    };
-
-                    // Enhance contrast for better OCR accuracy
-                    let ocr_img = enhance_contrast_ocr(ocr_img);
-
-                    let resized_w = ocr_img.width();
-                    let resized_h = ocr_img.height();
-
-                    // Run OCR
-                    match get_ocr_engine() {
-                        Ok(lock) => {
-                            let engine = lock.as_ref();
-                            match engine {
-                                Some(eng) => {
-                                    match eng.recognize(&ocr_img) {
-                                        Ok(rec_results) => {
-                                            let coord_scale_x = if resized_w > 0 { orig_w as f64 / resized_w as f64 } else { 1.0 };
-                                            let coord_scale_y = if resized_h > 0 { orig_h as f64 / resized_h as f64 } else { 1.0 };
-
-                                            let mut ocr_lines: Vec<OcrLine> = Vec::new();
-                                            let mut flat_text_parts: Vec<String> = Vec::new();
-
-                                            for result in &rec_results {
-                                                let line_text = result.text.trim().to_string();
-                                                if line_text.is_empty() { continue; }
-                                                flat_text_parts.push(line_text.clone());
-
-                                                let bbox = &result.bbox;
-                                                let rect = bbox.rect;
-                                                let bx = rect.left() as f64 * coord_scale_x;
-                                                let by = rect.top() as f64 * coord_scale_y;
-                                                let bw = (rect.right() - rect.left()) as f64 * coord_scale_x;
-                                                let bh = (rect.bottom() - rect.top()) as f64 * coord_scale_y;
-
-                                                let line_points = bbox.points.as_ref().map(|pts| {
-                                                    pts.iter().map(|p| OcrPoint {
-                                                        x: p.x as f64 * coord_scale_x,
-                                                        y: p.y as f64 * coord_scale_y,
-                                                    }).collect()
-                                                });
-
-                                                let tokens = split_line_to_words(&line_text);
-                                                let line_confidence = result.confidence;
-
-                                                if tokens.is_empty() {
-                                                    ocr_lines.push(OcrLine {
-                                                        words: vec![OcrWord { text: line_text, x: bx, y: by, w: bw, h: bh }],
-                                                        points: line_points,
-                                                        confidence: line_confidence,
-                                                    });
-                                                    continue;
-                                                }
-
-                                                let total_weight: f64 = tokens.iter().map(|t| token_width_weight(t)).sum();
-                                                let mut words: Vec<OcrWord> = Vec::new();
-                                                let mut x_offset = 0.0f64;
-                                                for token in &tokens {
-                                                    let token_w = if total_weight > 0.0 { bw * token_width_weight(token) / total_weight } else { bw };
-                                                    words.push(OcrWord { text: token.clone(), x: bx + x_offset, y: by, w: token_w, h: bh });
-                                                    x_offset += token_w;
-                                                }
-                                                ocr_lines.push(OcrLine { words, points: line_points, confidence: line_confidence });
-                                            }
-
-                                            drop(lock); // release engine lock ASAP
-
-                                            let flat_text = flat_text_parts.join("\n");
-                                            Some(OcrResult { text: flat_text, lines: ocr_lines, img_w: orig_w, img_h: orig_h })
-                                        }
-                                        Err(e) => {
-                                            log::warn!("PDF页{} OCR识别失败: {:?}", i + 1, e);
-                                            None
-                                        }
-                                    }
-                                }
-                                None => None,
-                            }
-                        }
-                        Err(e) => {
-                            log::warn!("PDF页{} 获取OCR引擎失败: {}", i + 1, e);
-                            None
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::warn!("PDF页{} 图片解码失败: {}", i + 1, e);
-                    None
-                }
-            }
-        } else {
-            None // shutting down
-        };
-
-        let ocr_elapsed = t_ocr_start.elapsed().as_millis();
-
-        // Encode to base64 data URL for preview
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
-        let data_url = format!("data:image/png;base64,{}", b64);
-
-        let ocr_info = ocr_result.as_ref()
-            .map(|r| format!("{} chars, {} lines", r.text.len(), r.lines.len()))
-            .unwrap_or_else(|| "skipped".to_string());
-
-        log::info!(
-            "Render+OCR page {} ({}x{}) @ {}dpi, OCR: {}ms ({})",
-            i + 1, dest_w, dest_h, effective_dpi, ocr_elapsed, ocr_info
-        );
-
-        results.push(RenderedOcrPage {
-            index: i,
-            image_data_url: data_url,
-            width: dest_w,
-            height: dest_h,
-            render_dpi: effective_dpi,
-            ocr_result,
-        });
-    }
-
-    drop(doc);
-    drop(file);
-
-    Ok(results)
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "ocr"))]
-pub(crate) fn render_and_ocr_pdf(_pdf_path: &str, _dpi: u32) -> Result<Vec<RenderedOcrPage>, String> {
-    Ok(vec![])
-}
-
 // =====================================================
 // Read files from disk
 // =====================================================
@@ -914,6 +810,8 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                 path: Some(path_str.clone()),
                 orig_w: None,
                 orig_h: None,
+                thumb_url: String::new(),
+                hash: sha256_file(&path_str),
             });
         } else if ext == "xml" {
             // Return XML as a single entry with ext="xml" — frontend will call parse_xml_invoice
@@ -926,6 +824,8 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                 path: Some(path_str.clone()),
                 orig_w: None,
                 orig_h: None,
+                thumb_url: String::new(),
+                hash: sha256_file(&path_str),
             });
         } else {
             non_ofd_paths.push((path_str, name, ext, size));
@@ -933,18 +833,20 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
     }
 
     // Process non-OFD files in parallel using rayon.
-    // **Optimization**: For image files, generate a small JPEG thumbnail instead of
+    // **Optimization**: For image files, generate a JPEG preview thumbnail instead of
     // sending the full base64-encoded image. A 300 DPI invoice (~3MB) would become
-    // ~4MB in base64 — the thumbnail is only ~30KB, a 100x reduction in IPC data.
+    // ~4MB in base64 — the preview thumbnail is only a few hundred KB at most.
     // The original file path is passed so Rust can read the full image for OCR/PDF.
-    // For PDF files, data_url is empty — they are rendered via render_and_ocr_pdf.
-    const THUMB_MAX_DIM: u32 = 600; // Thumbnail max longest side in pixels
+    // Longest side 1600px: sharp on a 1×1 A4 slot at 150%+ DPI scaling (the old
+    // 600px cap was upscaled ~2-3x and looked blurry; sidebar uses its own 180px thumb).
+    // For PDF files, data_url is empty — they are rendered via render_pdf_pages.
+    const THUMB_MAX_DIM: u32 = 1600; // Preview thumbnail max longest side in pixels
 
     let parallel_results: Vec<FileData> = non_ofd_paths
         .par_iter()
         .filter_map(|(path_str, name, ext, size)| {
             if ext == "pdf" {
-                // PDF files: no data_url needed — rendered on demand by render_and_ocr_pdf
+                // PDF files: no data_url needed — rendered on demand by render_pdf_pages
                 return Some(FileData {
                     name: name.clone(),
                     ext: ext.clone(),
@@ -953,6 +855,8 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                     path: Some(path_str.clone()),
                     orig_w: None,
                     orig_h: None,
+                    thumb_url: String::new(),
+                    hash: sha256_file(path_str),
                 });
             }
 
@@ -967,7 +871,7 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
             };
 
             // Decode image and capture original dimensions
-            let (thumbnail_data_url, img_orig_w, img_orig_h) = match image::load_from_memory(&bytes) {
+            let (thumbnail_data_url, thumb_data_url, img_orig_w, img_orig_h) = match image::load_from_memory(&bytes) {
                 Ok(img) => {
                     // Apply EXIF orientation so thumbnail + reported dimensions are correct.
                     // Browsers auto-rotate <img> based on EXIF, so frontend preview looks right.
@@ -986,7 +890,7 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                         let scale = THUMB_MAX_DIM as f32 / longest as f32;
                         let new_w = (ow as f32 * scale).round() as u32;
                         let new_h = (oh as f32 * scale).round() as u32;
-                        img.resize_exact(new_w, new_h, image::imageops::FilterType::Triangle)
+                        img.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3)
                     } else {
                         img
                     };
@@ -995,13 +899,14 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                     let data_url = encode_thumbnail_jpeg(&thumb_img)
                         .or_else(|| encode_thumbnail_png(&thumb_img))
                         .unwrap_or_else(|| encode_raw_base64(&bytes, ext));
+                    let thumb_url = encode_thumbnail_jpeg_max(&thumb_img, SIDEBAR_THUMB_MAX_DIM).unwrap_or_default();
 
-                    (data_url, ow, oh)
+                    (data_url, thumb_url, ow, oh)
                 }
                 Err(_) => {
                     // Image decode failed — fall back to raw base64
                     let data_url = encode_raw_base64(&bytes, ext);
-                    (data_url, 0, 0)
+                    (data_url.clone(), data_url, 0, 0)
                 }
             };
 
@@ -1013,6 +918,8 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
                 path: Some(path_str.clone()),
                 orig_w: if img_orig_w > 0 { Some(img_orig_w) } else { None },
                 orig_h: if img_orig_h > 0 { Some(img_orig_h) } else { None },
+                thumb_url: thumb_data_url,
+                hash: sha256_hex(&bytes),
             })
         })
         .collect();
@@ -1021,13 +928,31 @@ pub fn read_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String> {
     Ok(results)
 }
 
+/// 侧栏列表小缩略图最大边长（px）
+const SIDEBAR_THUMB_MAX_DIM: u32 = 180;
+/// 预览图最长边像素上限（防止超大物理页面按 150DPI 渲染出超大图）
+const PREVIEW_MAX_LONG_SIDE: u32 = 2200;
+/// 预览/缩略图 JPEG 质量（默认 75 的块效应在 1600px 预览图上肉眼可见）
+const THUMB_JPEG_QUALITY: u8 = 85;
+
 /// Encode an image as JPEG thumbnail, returns data URL on success.
 fn encode_thumbnail_jpeg(img: &image::DynamicImage) -> Option<String> {
     use base64::Engine;
-    let mut buf = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut buf, image::ImageFormat::Jpeg).ok()?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
+    let buf = encode_jpeg_with_quality(img, THUMB_JPEG_QUALITY).ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(buf);
     Some(format!("data:image/jpeg;base64,{}", b64))
+}
+
+/// 按最长边上限缩放后编码 JPEG 缩略图
+fn encode_thumbnail_jpeg_max(img: &image::DynamicImage, max_dim: u32) -> Option<String> {
+    let longest = img.width().max(img.height());
+    if longest <= max_dim {
+        return encode_thumbnail_jpeg(img);
+    }
+    let scale = max_dim as f32 / longest as f32;
+    let nw = ((img.width() as f32 * scale).round() as u32).max(1);
+    let nh = ((img.height() as f32 * scale).round() as u32).max(1);
+    encode_thumbnail_jpeg(&img.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3))
 }
 
 /// Encode an image as PNG thumbnail, returns data URL on success.
@@ -3323,7 +3248,7 @@ pub fn trim_white_edges(img: &image::DynamicImage, threshold: u8, pad: u32) -> (
 /// Fields used only for deserialization from JS (border/number/watermark rendered in preview only);
 /// page_num and print_date are also rendered into the PDF as text overlay images.
 /// are allowed to be dead code since they're needed for serde but not used in Rust PDF generation.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub struct RenderSettings {
@@ -3479,10 +3404,8 @@ pub struct FileSpec {
     pub ow: u32,
     pub oh: u32,
     pub rotation: i32,
-    /// Source type hint from frontend — affects compression strategy
-    /// "image" = photo/scanned image file → JPEG compression is fine
-    /// "pdf-page" = rendered PDF page → FlateDecode (lossless) is better for text
-    /// "ofd-page" = OFD extracted image → usually text-like → FlateDecode
+    /// Source type hint from frontend: "image" / "pdf-page" / "ofd-page".
+    /// "pdf-page" 走矢量 Form XObject 直通；其余按图片编码为 JPEG（q90）。
     #[serde(default)]
     pub source_type: Option<String>,
     /// Original PDF file path (for PDF passthrough optimization).
@@ -3519,7 +3442,7 @@ pub struct SlotSpec {
 }
 
 /// A page = array of slots.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PageSpec {
     pub slots: Vec<SlotSpec>,
@@ -3537,7 +3460,7 @@ pub struct LayoutRenderRequest {
     pub settings: RenderSettings,
 }
 
-/// A layout slot in mm coordinates (bottom-left origin, for printpdf).
+/// A layout slot in mm coordinates (bottom-left origin, for PDF layout).
 struct LayoutSlotMm {
     x_mm: f32,
     y_mm: f32,
@@ -3554,7 +3477,7 @@ fn reimburse_align_offset(settings: &RenderSettings, slot_w: f32, draw_w: f32) -
     }
 }
 
-/// Calculate layout slot positions in mm (bottom-left origin for printpdf).
+/// Calculate layout slot positions in mm (bottom-left origin for PDF layout).
 fn calculate_layout_mm(settings: &RenderSettings) -> (Vec<LayoutSlotMm>, f32, f32) {
     let pw = settings.paper_w;
     let ph = settings.paper_h;
@@ -3659,7 +3582,7 @@ fn calculate_layout_mm(settings: &RenderSettings) -> (Vec<LayoutSlotMm>, f32, f3
     let mut slots = Vec::new();
     for r in 0..settings.rows as usize {
         for c in 0..settings.cols as usize {
-            // Convert row from JS (top-down) to printpdf (bottom-up)
+            // Convert row from JS (top-down) to PDF (bottom-up)
             let row_from_bottom = settings.rows as usize - 1 - r;
             let x_mm = ml + c as f32 * (sw + ml + mr + gh);
             // Bottom-up: effective_fm (footer) + mb (row bottom margin) + row offset
@@ -4295,13 +4218,6 @@ fn apply_color_mode(img: image::DynamicImage, mode: &str) -> image::DynamicImage
     }
 }
 
-/// Cached XObject info: image dimensions in mm + registered XObjectId.
-struct CachedXobj {
-    iw_mm: f32,
-    ih_mm: f32,
-    xobj_id: printpdf::XObjectId,
-}
-
 /// Decode all unique images, apply trim + color mode.
 /// Rotation is NOT applied here — it's per-slot and handled in build_page_ops.
 /// Returns decoded images indexed by file_index.
@@ -4317,7 +4233,7 @@ struct CachedXobj {
 /// operations are needed (no trim, no color mode change, no EXIF rotation),
 /// the raw JPEG bytes are preserved in ImageSource::JpegPassthrough.
 /// This avoids re-reading the file from disk at PDF generation time.
-/// At PDF generation, ALL images are decoded → raw pixels → FlateDecode (lossless).
+/// PDF 页不在此解码（走 pdf_path 直通/回退）；其余图片在生成时按需直通原 JPEG 或重编码 JPEG。
 fn decode_images(
     files: &[FileSpec],
     settings: &RenderSettings,
@@ -4342,6 +4258,10 @@ fn decode_images(
         .map(|file_spec| {
             // Check shutdown flag — abort image decoding if app is closing
             if SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return None;
+            }
+            // PDF 页走直通/光栅回退（按 pdf_path 处理），不消费预览 dataUrl
+            if file_spec.pdf_path.is_some() {
                 return None;
             }
 
@@ -4383,10 +4303,8 @@ fn decode_images(
             let has_exif_rotation = exif_orientation != 1;
 
             // ---- 清晰度优化：判定是否需要自动增强 ----
-            // PDF 页走矢量直通，与分辨率无关，永不增强。
             // 开启自动增强后图片源一律增强，不再按 DPI 阈值筛选（issue #52）。
-            let is_pdf_page = file_spec.pdf_path.is_some();
-            let want_enhance = auto_enhance && !is_pdf_page;
+            let want_enhance = auto_enhance;
 
             // 需增强时禁止 JPEG 直通，改走「解码 → 增强」路径。
             let jpeg_needs_enhance = is_jpeg_bytes(&bytes) && want_enhance;
@@ -4466,256 +4384,6 @@ fn decode_base64_to_bytes(data_url: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("base64 decode error: {}", e))
 }
 
-/// Get or create a cached XObject for (file_index, rotation).
-/// All images: decode → rotate → RawImage → add_image (FlateDecode, lossless).
-fn get_cached_xobj(
-    doc: &mut printpdf::PdfDocument,
-    cache: &mut std::collections::HashMap<(usize, i32), CachedXobj>,
-    file_idx: usize,
-    rotation: i32,
-    sources: &[Option<ImageSource>],
-) -> Option<CachedXobj> {
-    let key = (file_idx, rotation);
-
-    if let Some(cached) = cache.get(&key) {
-        return Some(CachedXobj {
-            iw_mm: cached.iw_mm,
-            ih_mm: cached.ih_mm,
-            xobj_id: cached.xobj_id.clone(),
-        });
-    }
-
-    let source = sources[file_idx].as_ref()?;
-
-    let (iw_mm, ih_mm, xobj_id) = match source {
-        ImageSource::Decoded(img) => {
-            // Current pipeline: rotate → RawImage → add_image
-            let rotated = match ((rotation % 360) + 360) % 360 {
-                90  => img.rotate90(),
-                180 => img.rotate180(),
-                270 => img.rotate270(),
-                _   => img.clone(),
-            };
-            let (iw, ih) = (rotated.width(), rotated.height());
-            let iw_mm = iw as f32 * 25.4 / RENDER_DPI as f32;
-            let ih_mm = ih as f32 * 25.4 / RENDER_DPI as f32;
-            let raw_image = match printpdf::RawImage::from_dynamic_image(rotated) {
-                Ok(ri) => ri,
-                Err(e) => {
-                    log::warn!("RawImage conversion failed for file {} rot {}: {}", file_idx, rotation, e);
-                    return None;
-                }
-            };
-            let xobj_id = doc.add_image(&raw_image);
-            (iw_mm, ih_mm, xobj_id)
-        }
-        ImageSource::JpegPassthrough { raw_bytes, width, height, num_components } => {
-            let rot = ((rotation % 360) + 360) % 360;
-            if rot == 90 || rot == 270 {
-                // Must decode → rotate → re-encode: fallback to standard pipeline
-                let img = match image::load_from_memory(raw_bytes) {
-                    Ok(i) => i,
-                    Err(e) => {
-                        log::warn!("JPEG passthrough fallback decode failed for file {}: {}", file_idx, e);
-                        return None;
-                    }
-                };
-                let rotated = if rot == 90 { img.rotate90() } else { img.rotate270() };
-                let (iw, ih) = (rotated.width(), rotated.height());
-                let iw_mm = iw as f32 * 25.4 / RENDER_DPI as f32;
-                let ih_mm = ih as f32 * 25.4 / RENDER_DPI as f32;
-                let raw_image = match printpdf::RawImage::from_dynamic_image(rotated) {
-                    Ok(ri) => ri,
-                    Err(e) => {
-                        log::warn!("RawImage conversion failed for file {} rot {}: {}", file_idx, rotation, e);
-                        return None;
-                    }
-                };
-                let xobj_id = doc.add_image(&raw_image);
-                (iw_mm, ih_mm, xobj_id)
-            } else {
-                // 0° or 180° rotation: JPEG passthrough via ExternalXObject!
-                let iw_mm = *width as f32 * 25.4 / RENDER_DPI as f32;
-                let ih_mm = *height as f32 * 25.4 / RENDER_DPI as f32;
-                let color_space: &[u8] = match num_components {
-                    1 => b"DeviceGray",
-                    4 => b"DeviceCMYK",
-                    _ => b"DeviceRGB",
-                };
-                let mut dict = std::collections::BTreeMap::new();
-                dict.insert("Type".to_string(), printpdf::xobject::DictItem::Name(b"XObject".to_vec()));
-                dict.insert("Subtype".to_string(), printpdf::xobject::DictItem::Name(b"Image".to_vec()));
-                dict.insert("Width".to_string(), printpdf::xobject::DictItem::Int(*width as i64));
-                dict.insert("Height".to_string(), printpdf::xobject::DictItem::Int(*height as i64));
-                dict.insert("BitsPerComponent".to_string(), printpdf::xobject::DictItem::Int(8));
-                dict.insert("ColorSpace".to_string(), printpdf::xobject::DictItem::Name(color_space.to_vec()));
-                dict.insert("Filter".to_string(), printpdf::xobject::DictItem::Name(b"DCTDecode".to_vec()));
-                let external_xobj = printpdf::xobject::ExternalXObject {
-                    stream: printpdf::xobject::ExternalStream {
-                        dict,
-                        content: raw_bytes.clone(),
-                        compress: false,
-                    },
-                    width: Some(printpdf::units::Px(*width as usize)),
-                    height: Some(printpdf::units::Px(*height as usize)),
-                    dpi: Some(RENDER_DPI as f32),
-                };
-                let xobj_id = doc.add_xobject(&external_xobj);
-                (iw_mm, ih_mm, xobj_id)
-            }
-        }
-    };
-
-    let cached = CachedXobj { iw_mm, ih_mm, xobj_id: xobj_id.clone() };
-    cache.insert(key, cached);
-
-    Some(CachedXobj { iw_mm, ih_mm, xobj_id })
-}
-
-/// Build page operations for one page using decoded images + XObject cache.
-fn build_page_ops(
-    doc: &mut printpdf::PdfDocument,
-    page_spec: &PageSpec,
-    settings: &RenderSettings,
-    slot_positions: &[LayoutSlotMm],
-    sources: &[Option<ImageSource>],
-    xobj_cache: &mut std::collections::HashMap<(usize, i32), CachedXobj>,
-) -> Vec<printpdf::Op> {
-    let mut ops = Vec::new();
-
-    for (slot_idx, slot_spec) in page_spec.slots.iter().enumerate() {
-        let file_idx = match slot_spec.file_index {
-            Some(idx) if idx < sources.len() && sources[idx].is_some() => idx,
-            _ => continue,
-        };
-
-        if slot_idx < slot_positions.len() {
-            let sp = &slot_positions[slot_idx];
-            log::info!("printpdf fallback: slot[{}] x={:.2}mm y={:.2}mm w={:.2}mm h={:.2}mm",
-                slot_idx, sp.x_mm, sp.y_mm, sp.w_mm, sp.h_mm);
-        }
-
-        let rotation = slot_spec.rotation;
-        let cached = match get_cached_xobj(doc, xobj_cache, file_idx, rotation, sources) {
-            Some(c) => c,
-            None => continue,
-        };
-
-        let iw_mm = cached.iw_mm;
-        let ih_mm = cached.ih_mm;
-
-        // Compute scale to fit in slot
-        let (mut scale_x, mut scale_y) = match settings.fit_mode.as_str() {
-            "fill" => {
-                let sx = slot_positions[slot_idx].w_mm / iw_mm;
-                let sy = slot_positions[slot_idx].h_mm / ih_mm;
-                (sx, sy)
-            }
-            "original" => (1.0, 1.0),
-            "custom" => {
-                let contain_s = (slot_positions[slot_idx].w_mm / iw_mm)
-                    .min(slot_positions[slot_idx].h_mm / ih_mm);
-                let s = contain_s * settings.custom_scale;
-                (s, s)
-            }
-            _ => {
-                // "contain"
-                let s = (slot_positions[slot_idx].w_mm / iw_mm)
-                    .min(slot_positions[slot_idx].h_mm / ih_mm);
-                (s, s)
-            }
-        };
-
-        // Per-slot scale override
-        let per_scale = slot_spec.scale.unwrap_or(1.0);
-        if per_scale != 1.0 {
-            scale_x *= per_scale;
-            scale_y *= per_scale;
-        }
-
-        // Centered position in slot (bottom-left origin).
-        // 报销单模式：纵向贴段顶、水平按 reimburse_align；常规模式：居中。
-        let draw_w_mm = iw_mm * scale_x;
-        let draw_h_mm = ih_mm * scale_y;
-        let mut offset_x_mm = slot_positions[slot_idx].x_mm;
-        let mut offset_y_mm = if settings.reimburse_mode {
-            slot_positions[slot_idx].y_mm + (slot_positions[slot_idx].h_mm - draw_h_mm)
-        } else {
-            slot_positions[slot_idx].y_mm + (slot_positions[slot_idx].h_mm - draw_h_mm) / 2.0
-        };
-        if settings.reimburse_mode {
-            offset_x_mm += reimburse_align_offset(settings, slot_positions[slot_idx].w_mm, draw_w_mm);
-        } else {
-            offset_x_mm += (slot_positions[slot_idx].w_mm - draw_w_mm) / 2.0;
-        }
-
-        // Per-slot offset override
-        let per_ox = slot_spec.offset_x.unwrap_or(0.0);
-        let per_oy = slot_spec.offset_y.unwrap_or(0.0);
-        if per_ox != 0.0 { offset_x_mm += per_ox; }
-        if per_oy != 0.0 { offset_y_mm -= per_oy; }  // JS Y+ is down, PDF Y+ is up
-
-        // Convert mm to Pt — XObjectTransform uses Pt
-        let offset_x_pt = offset_x_mm * MM_TO_PT;
-        let offset_y_pt = offset_y_mm * MM_TO_PT;
-
-        // For JPEG passthrough with 180° rotation, use PDF transform matrix
-        // instead of pixel-level rotation (which would require decode).
-        // 仅限 JpegPassthrough（像素未烘焙旋转）；Decoded 路径已在
-        // get_cached_xobj 像素级烘焙，此处再转一次会双重旋转抵消（等于没转）
-        let rotate_op = {
-            let rot = ((rotation % 360) + 360) % 360;
-            let is_unbaked_jpeg = matches!(
-                sources.get(file_idx),
-                Some(Some(ImageSource::JpegPassthrough { .. }))
-            );
-            if rot == 180 && is_unbaked_jpeg {
-                // Rotate 180° around the center of the drawn image
-                Some(printpdf::XObjectRotation {
-                    angle_ccw_degrees: 180.0,
-                    rotation_center_x: printpdf::units::Px((iw_mm * RENDER_DPI as f32 / 25.4 / 2.0) as usize),
-                    rotation_center_y: printpdf::units::Px((ih_mm * RENDER_DPI as f32 / 25.4 / 2.0) as usize),
-                })
-            } else {
-                None
-            }
-        };
-
-        // Clip to slot boundary — prevents per-slot scale/offset from overflowing
-        // into adjacent slots in the PDF output. Uses raw PDF operators:
-        //   q  re  W  n  Do  Q
-        let slot_x_pt = slot_positions[slot_idx].x_mm * MM_TO_PT;
-        let slot_y_pt = slot_positions[slot_idx].y_mm * MM_TO_PT;
-        let slot_w_pt = slot_positions[slot_idx].w_mm * MM_TO_PT;
-        let slot_h_pt = slot_positions[slot_idx].h_mm * MM_TO_PT;
-
-        use printpdf::DictItem as DI;
-        ops.push(printpdf::Op::SaveGraphicsState);
-        ops.push(printpdf::Op::Unknown {
-            key: "re".into(),
-            value: vec![DI::Real(slot_x_pt), DI::Real(slot_y_pt), DI::Real(slot_w_pt), DI::Real(slot_h_pt)],
-        });
-        ops.push(printpdf::Op::Unknown { key: "W".into(), value: vec![] });
-        ops.push(printpdf::Op::Unknown { key: "n".into(), value: vec![] });
-
-        ops.push(printpdf::Op::UseXobject {
-            id: cached.xobj_id.clone(),
-            transform: printpdf::XObjectTransform {
-                translate_x: Some(printpdf::Pt(offset_x_pt)),
-                translate_y: Some(printpdf::Pt(offset_y_pt)),
-                scale_x: Some(scale_x),
-                scale_y: Some(scale_y),
-                dpi: Some(RENDER_DPI as f32),
-                rotate: rotate_op,
-            },
-        });
-
-        ops.push(printpdf::Op::RestoreGraphicsState);
-    }
-
-    ops
-}
-
 /// Progress callback type: phase name + current (1-based) + total
 pub type ProgressFn = Box<dyn Fn(&str, u32, u32) + Send>;
 
@@ -4738,7 +4406,51 @@ pub fn generate_pdf_from_layout(
     Ok(warning)
 }
 
-/// 双管道生成主体：lopdf 直通 → printpdf 回退，产出（矢量/嵌图）PDF 到 output_path。
+/// 直通失败时的统一光栅回退：PDF 页按 300 DPI 栅格化后复用同一 lopdf 版式管道。
+fn generate_pdf_raster_fallback(
+    request: &LayoutRenderRequest,
+    output_path: &std::path::Path,
+    on_progress: Option<&ProgressFn>,
+    mut sources: Vec<Option<ImageSource>>,
+) -> Result<(), String> {
+    let mut files = request.files.clone();
+    let total = files.len() as u32;
+    let mut cache: std::collections::HashMap<(String, u32), image::DynamicImage> =
+        std::collections::HashMap::new();
+    for (idx, file) in files.iter_mut().enumerate() {
+        if let Some(pdf_path) = file.pdf_path.clone() {
+            if let Some(page_idx) = file.pdf_page_idx {
+                let key = (pdf_path.clone(), page_idx);
+                let img = if let Some(cached) = cache.get(&key) {
+                    cached.clone()
+                } else {
+                    let rendered = render_pdf_page_image(&pdf_path, page_idx, RENDER_DPI)
+                        .map_err(|e| format!("PDF光栅化回退失败 {} 第{}页: {}", pdf_path, page_idx + 1, e))?;
+                    let rendered = apply_color_mode(rendered, &request.settings.color_mode);
+                    cache.insert(key, rendered.clone());
+                    rendered
+                };
+                sources[idx] = Some(ImageSource::Decoded(img));
+            } else {
+                sources[idx] = None;
+            }
+            // 清掉 pdf_path 后由统一图片管道烘焙旋转/裁剪/缩放，保持与主路径同源
+            file.pdf_path = None;
+            file.pdf_page_idx = None;
+        }
+        if let Some(cb) = on_progress {
+            cb("decode", (idx + 1) as u32, total);
+        }
+    }
+    let fallback_request = LayoutRenderRequest {
+        files,
+        pages: request.pages.clone(),
+        settings: request.settings.clone(),
+    };
+    generate_pdf_passthrough(&fallback_request, output_path, on_progress, &sources)
+}
+
+/// 生成 PDF：lopdf 直通为主；直通失败时统一走 300 DPI 光栅回退（同一版式管道）。
 fn generate_pdf_from_layout_inner(
     request: &LayoutRenderRequest,
     output_path: &std::path::Path,
@@ -4759,8 +4471,6 @@ fn generate_pdf_from_layout_inner(
         None
     };
 
-    // Decode all unique images (base64 → ImageSource) — needed for both
-    // the lopdf hybrid path (images as JPEG XObjects) and the printpdf fallback.
     let total_files = request.files.len() as u32;
     if let Some(ref cb) = &on_progress {
         cb("decode", 0, total_files);
@@ -4770,236 +4480,16 @@ fn generate_pdf_from_layout_inner(
         cb("decode", total_files, total_files);
     }
 
-    // Hybrid lopdf passthrough: handles ALL scenarios — pure PDF, pure images,
-    // and mixed PDF + image/OFD. PDF pages stay vector-sharp; images are
-    // encoded as JPEG XObjects. Falls back to printpdf pipeline on any error.
     match generate_pdf_passthrough(request, output_path, on_progress, &sources) {
-        Ok(()) => return Ok(font_warning),
+        Ok(()) => Ok(font_warning),
         Err(e) => {
-            log::warn!("lopdf直通失败，回退printpdf渲染管道: {}", e);
-            // Continue with printpdf pipeline below
+            log::warn!("lopdf直通失败，回退300dpi光栅管道: {}", e);
+            generate_pdf_raster_fallback(request, output_path, on_progress, sources)?;
+            Ok(font_warning)
         }
     }
-
-    let total_pages = request.pages.len() as u32;
-    let (slot_positions, pw, ph) = calculate_layout_mm(&request.settings);
-
-    // Create PDF document (new API: no page dimensions at creation time)
-    let mut doc = printpdf::PdfDocument::new("发票酱");
-
-    // Step 2: Build pages, caching XObjects by (file_index, rotation) to avoid redundant work.
-    let mut xobj_cache: std::collections::HashMap<(usize, i32), CachedXobj> = std::collections::HashMap::new();
-
-    // Pre-load CJK font for text overlay
-    let text_font = if request.settings.page_num || request.settings.print_date || request.settings.footer_text.as_ref().map_or(false, |t| !t.is_empty()) {
-        load_system_font()
-    } else {
-        None
-    };
-
-    for (i, page_spec) in request.pages.iter().enumerate() {
-        // Check shutdown flag — abort PDF generation if app is closing
-        if SHUTTING_DOWN.load(Ordering::SeqCst) {
-            return Err("应用正在关闭，PDF生成已中止".to_string());
-        }
-        // 双面+逐份的空白分隔页：两条生成管道口径一致，空 ops 也要保留这一页
-        if page_spec.blank {
-            doc.pages.push(printpdf::PdfPage::new(
-                printpdf::Mm(pw), printpdf::Mm(ph), Vec::new()
-            ));
-            if let Some(ref cb) = &on_progress {
-                cb("build", (i + 1) as u32, total_pages);
-            }
-            continue;
-        }
-        let mut ops = build_page_ops(
-            &mut doc,
-            page_spec,
-            &request.settings,
-            &slot_positions,
-            &sources,
-            &mut xobj_cache,
-        );
-
-        // Add text overlay (page number + print date) for printpdf fallback path
-        let pp_page_num_text = if request.settings.page_num {
-            format!("第 {} 页 / 共 {} 页", i + 1, request.pages.len())
-        } else {
-            String::new()
-        };
-        let pp_print_date_text = if request.settings.print_date {
-            let now = std::time::SystemTime::now();
-            let duration = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            let (year, month, day) = days_to_ymd((duration.as_secs() / 86400) as i64);
-            format!("打印日期 {:04}-{:02}-{:02}", year, month, day)
-        } else {
-            String::new()
-        };
-        let footer_text = request.settings.footer_text.clone().unwrap_or_default();
-        if let Some((png_bytes, _img_w, _img_h)) = render_text_overlay(
-            &text_font, &pp_page_num_text, &pp_print_date_text, &footer_text, pw, request.pages.len()
-        ) {
-            let mut warnings = Vec::new();
-            match printpdf::RawImage::decode_from_bytes(&png_bytes, &mut warnings) {
-                Ok(raw_img) => {
-                    let img_w = raw_img.width as f32;
-                    let img_h = raw_img.height as f32;
-                    let xobj_id = doc.add_image(&raw_img);
-
-                    // Position: bottom-center, (margin_bottom + 5mm) from bottom
-                    // RawImage dimensions are in pixels; scale from RENDER_DPI to PDF pt
-                    let img_w_pt = img_w * 72.0 / RENDER_DPI as f32;
-                    let img_h_pt = img_h * 72.0 / RENDER_DPI as f32;
-                    let pw_pt = pw * MM_TO_PT;
-                    let x_pt = (pw_pt - img_w_pt) / 2.0;
-                    let y_pt = 3.0 * MM_TO_PT; // 3mm from bottom edge
-
-                    ops.push(printpdf::Op::SaveGraphicsState);
-                    ops.push(printpdf::Op::UseXobject {
-                        id: xobj_id,
-                        transform: printpdf::XObjectTransform {
-                            translate_x: Some(printpdf::Pt(x_pt)),
-                            translate_y: Some(printpdf::Pt(y_pt)),
-                            scale_x: Some(img_w_pt),
-                            scale_y: Some(img_h_pt),
-                            dpi: Some(RENDER_DPI as f32),
-                            rotate: None,
-                        },
-                    });
-                    ops.push(printpdf::Op::RestoreGraphicsState);
-                    log::info!("printpdf fallback: page {} text overlay added", i);
-                }
-                Err(e) => {
-                    log::warn!("printpdf fallback: page {} text overlay RawImage decode failed: {}", i, e);
-                }
-            }
-        } else {
-            log::warn!("printpdf fallback: page {} render_text_overlay returned None", i);
-        }
-
-        // 粘贴单：装订线 + 右下角签字栏
-        if let Some(geom) = paste_sheet_geom(&request.settings, pw * MM_TO_PT, ph * MM_TO_PT) {
-            ops.extend(build_paste_sheet_ops_printpdf(&geom));
-            let px_per_mm = RENDER_DPI as f32 / 25.4;
-            let push_text_png = |doc: &mut printpdf::PdfDocument, ops: &mut Vec<printpdf::Op>, png: &[u8], x_pt: f32, y_pt: f32| {
-                let mut warnings = Vec::new();
-                if let Ok(raw_img) = printpdf::RawImage::decode_from_bytes(png, &mut warnings) {
-                    let img_w_pt = raw_img.width as f32 * 72.0 / RENDER_DPI as f32;
-                    let img_h_pt = raw_img.height as f32 * 72.0 / RENDER_DPI as f32;
-                    let xobj_id = doc.add_image(&raw_img);
-                    ops.push(printpdf::Op::SaveGraphicsState);
-                    ops.push(printpdf::Op::UseXobject {
-                        id: xobj_id,
-                        transform: printpdf::XObjectTransform {
-                            translate_x: Some(printpdf::Pt(x_pt)),
-                            translate_y: Some(printpdf::Pt(y_pt)),
-                            scale_x: Some(img_w_pt),
-                            scale_y: Some(img_h_pt),
-                            dpi: Some(RENDER_DPI as f32),
-                            rotate: None,
-                        },
-                    });
-                    ops.push(printpdf::Op::RestoreGraphicsState);
-                } else {
-                    log::warn!("printpdf fallback: page {} paste-sheet PNG decode failed", i);
-                }
-            };
-            if let (Some(bt), Some(y)) = (geom.bind_text.as_deref(), geom.bind_y) {
-                if !bt.trim().is_empty() {
-                    let width_px = (pw * px_per_mm) as u32;
-                    if let Some((png, w, _h)) = render_cells_overlay(
-                        &text_font, &[bt.to_string()], width_px, geom.bind_size_mm, [51u8, 65u8, 85u8, 255u8],
-                    ) {
-                        let w_pt = w as f32 * 72.0 / RENDER_DPI as f32;
-                        push_text_png(&mut doc, &mut ops, &png, (pw * MM_TO_PT - w_pt) / 2.0, y + 1.2 * MM_TO_PT);
-                    }
-                }
-            }
-            if let Some(t) = &geom.sig {
-                let width_px = ((t.x1 - t.x0) / MM_TO_PT * px_per_mm) as u32;
-                if let Some((png, _w, h)) = render_cells_overlay(
-                    &text_font, &t.labels, width_px, 3.5, [51u8, 65u8, 85u8, 255u8],
-                ) {
-                    let h_pt = h as f32 * 72.0 / RENDER_DPI as f32;
-                    push_text_png(&mut doc, &mut ops, &png, t.x0, t.mid_y + ((t.y1 - t.mid_y) - h_pt) / 2.0);
-                }
-            }
-        }
-
-        // Skip empty pages — avoid generating blank PDF pages when
-        // all slots have no valid images (e.g. last page with fewer files)
-        if ops.is_empty() {
-            log::info!("Skipping empty page {}", i + 1);
-            continue;
-        }
-
-        let page = printpdf::PdfPage::new(
-            printpdf::Mm(pw),
-            printpdf::Mm(ph),
-            ops,
-        );
-        doc.pages.push(page);
-
-        // Report progress (1-based page number)
-        if let Some(ref cb) = on_progress {
-            cb("build", (i + 1) as u32, total_pages);
-        }
-    }
-
-    // Step 3: Save PDF — can be slow for large documents
-    // Check shutdown before starting the expensive save operation
-    if SHUTTING_DOWN.load(Ordering::SeqCst) {
-        return Err("应用正在关闭，PDF生成已中止".to_string());
-    }
-    if let Some(ref cb) = on_progress {
-        cb("save", 0, 1);
-    }
-
-    // Save PDF — custom options for print quality.
-    //
-    // **Performance notes**:
-    // - `optimize: false`: skip printpdf's save-time re-encoding pass. Our images
-    //   are already at target quality (300 DPI, JPEG passthrough or pre-decoded).
-    //   Re-encoding is the #1 bottleneck — disabling it saves 60-80% of save time.
-    // - `quality: 0.90`: JPEG encoding is faster than 0.95 with imperceptible difference.
-    // - FlateDecode used only when text content is present (quality-sensitive).
-    let has_text_content = request.files.iter().any(|f| {
-        f.source_type.as_deref() == Some("pdf-page") || f.source_type.as_deref() == Some("ofd-page")
-    });
-    let save_opts = printpdf::PdfSaveOptions {
-        optimize: false,   // Skip re-encoding — images are already at target quality
-        subset_fonts: true,
-        secure: false,     // Allow Op::Unknown for per-slot clipping paths (re/W/n)
-        image_optimization: Some(printpdf::ImageOptimizationOptions {
-            quality: Some(0.90),           // Fast JPEG encoding (0.95 was 40% slower)
-            max_image_size: None,          // NO size limit (default "2MB" downsamples invoices!)
-            auto_optimize: Some(true),     // Remove alpha if opaque, detect greyscale
-            convert_to_greyscale: None,    // Don't force greyscale
-            dither_greyscale: None,
-            format: Some(if has_text_content {
-                printpdf::ImageCompression::Flate  // Lossless for rendered text pages
-            } else {
-                printpdf::ImageCompression::Auto   // JPEG for photos, Flate for sharp
-            }),
-        }),
-    };
-
-    let mut warnings = Vec::new();
-    let pdf_bytes = doc.save(&save_opts, &mut warnings);
-
-    if !warnings.is_empty() {
-        log::warn!("PDF save warnings: {} items", warnings.len());
-    }
-
-    std::fs::write(output_path, &pdf_bytes)
-        .map_err(|e| format!("写入文件失败: {}", e))?;
-
-    if let Some(ref cb) = on_progress {
-        cb("save", 1, 1);
-    }
-
-    Ok(font_warning)
 }
+
 
 // =====================================================
 // PDF Passthrough — Form XObject based vector-preserving pipeline
@@ -5009,7 +4499,7 @@ fn generate_pdf_from_layout_inner(
 /// Returns ((x1, y1, x2, y2), (width_pt, height_pt)).
 /// CropBox takes precedence over MediaBox (PDF spec 7.7.3.3).
 /// Walks up the page tree to inherit from parent nodes if not on the page itself.
-fn get_page_effective_box(source: &lopdf::Document, page_id: lopdf::ObjectId) -> Result<((f32, f32, f32, f32), (f32, f32)), String> {
+pub(crate) fn get_page_effective_box(source: &lopdf::Document, page_id: lopdf::ObjectId) -> Result<((f32, f32, f32, f32), (f32, f32)), String> {
     let mut current_id = page_id;
     let mut visited = std::collections::HashSet::new();
 
@@ -5107,7 +4597,7 @@ fn parse_box_array(box_obj: &lopdf::Object, source: &lopdf::Document) -> Result<
 /// Read the /Rotate attribute from a PDF page dictionary.
 /// Walks up the page tree (inherits from parent if not set on page itself).
 /// Returns the rotation angle in degrees (0, 90, 180, or 270). Defaults to 0.
-fn get_page_rotation(source: &lopdf::Document, page_id: lopdf::ObjectId) -> i32 {
+pub(crate) fn get_page_rotation(source: &lopdf::Document, page_id: lopdf::ObjectId) -> i32 {
     let mut current_id = page_id;
     let mut visited = std::collections::HashSet::new();
 
@@ -5317,17 +4807,70 @@ fn trim_box_to_crop_pt(
     Some((cx, cy, cw, ch))
 }
 
+/// 读取注标属性：注标字典缺失时沿 /Parent（AcroForm 字段 / 控件拆分写法）查找。
+/// 部分签章系统把 /AP、/Rect 等放在父字段上，只认注标本身会让整页印章被跳过。
+fn annot_lookup(
+    source: &lopdf::Document,
+    annot: &lopdf::Dictionary,
+    key: &[u8],
+) -> Option<lopdf::Object> {
+    let mut dict = annot.clone();
+    for _ in 0..5 {
+        if let Ok(value) = dict.get(key) {
+            return Some(value.clone());
+        }
+        match dict.get(b"Parent") {
+            Ok(lopdf::Object::Reference(id)) => match source.get_dictionary(*id) {
+                Ok(parent) => dict = parent.clone(),
+                Err(_) => return None,
+            },
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// 解析数字数组；数组本身和元素都允许是间接引用（/Rect、/BBox 被做成间接对象时
+/// 旧逻辑直接 continue 会丢掉整条注标，印章消失）。
+fn parse_number_array(doc: &lopdf::Document, obj: &lopdf::Object) -> Vec<f32> {
+    let number_of = |o: &lopdf::Object| -> Option<f32> {
+        match o {
+            lopdf::Object::Real(f) => Some(*f),
+            lopdf::Object::Integer(i) => Some(*i as f32),
+            lopdf::Object::Reference(id) => match doc.get_object(*id).ok()? {
+                lopdf::Object::Real(f) => Some(*f),
+                lopdf::Object::Integer(i) => Some(*i as f32),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let resolved = match obj {
+        lopdf::Object::Reference(id) => match doc.get_object(*id) {
+            Ok(o) => o,
+            Err(_) => return Vec::new(),
+        },
+        other => other,
+    };
+    match resolved {
+        lopdf::Object::Array(arr) => arr.iter().filter_map(number_of).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// 解析注标的正常外观流（/AP /N）。
 /// /N 有两种形态：外观流本身（直接或引用），或「外观状态字典」（签章/印章系统
 /// 常见，键是状态名、值是流）。后者若直接跳过，注标会被整条丢弃——表现为印章
-/// 在导出/打印的 PDF 中消失。状态字典按 /AS 当前状态取，缺省取第一个有效外观流。
+/// 在导出/打印的 PDF 中消失。状态字典按 /AS 当前状态取；缺省优先取内容非空的
+/// 外观流（"Off" 之类的空状态流会让印章画成空白），全部为空则取第一个有效流。
 fn resolve_annot_normal_appearance(
     source: &lopdf::Document,
     annot: &lopdf::Dictionary,
 ) -> Option<lopdf::Object> {
-    let ap_dict = match annot.get(b"AP") {
-        Ok(lopdf::Object::Dictionary(d)) => d.clone(),
-        Ok(lopdf::Object::Reference(id)) => source.get_dictionary(*id).ok()?.clone(),
+    let ap_obj = annot_lookup(source, annot, b"AP")?;
+    let ap_dict = match ap_obj {
+        lopdf::Object::Dictionary(d) => d,
+        lopdf::Object::Reference(id) => source.get_dictionary(id).ok()?.clone(),
         _ => return None,
     };
     let n_obj = ap_dict.get(b"N").ok()?.clone();
@@ -5347,19 +4890,32 @@ fn resolve_annot_normal_appearance(
                 };
                 if matches!(resolved, lopdf::Object::Stream(_)) { Some(obj.clone()) } else { None }
             };
-            if let Ok(lopdf::Object::Name(state)) = annot.get(b"AS") {
+            let non_empty = |obj: &lopdf::Object| -> bool {
+                let resolved = match obj {
+                    lopdf::Object::Reference(id) => source.get_object(*id).ok(),
+                    other => Some(other),
+                };
+                matches!(resolved, Some(lopdf::Object::Stream(s)) if !s.content.is_empty())
+            };
+            if let Some(lopdf::Object::Name(state)) = annot_lookup(source, annot, b"AS") {
                 if let Ok(obj) = states.get(state.as_slice()) {
                     if let Some(found) = pick(obj) {
                         return Some(found);
                     }
                 }
             }
+            let mut fallback: Option<lopdf::Object> = None;
             for (_key, value) in states.iter() {
                 if let Some(found) = pick(value) {
-                    return Some(found);
+                    if non_empty(value) {
+                        return Some(found);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(found);
+                    }
                 }
             }
-            None
+            fallback
         }
         _ => None,
     }
@@ -5506,25 +5062,36 @@ fn extract_page_as_form_xobject(
 
     if let Ok(page_dict) = source.get_dictionary(page_id) {
         if let Ok(annots_obj) = page_dict.get(b"Annots") {
-            let annot_refs: Vec<lopdf::ObjectId> = match annots_obj {
-                lopdf::Object::Array(arr) => {
-                    arr.iter().filter_map(|o| {
-                        if let lopdf::Object::Reference(id) = o { Some(*id) } else { None }
-                    }).collect()
-                }
-                lopdf::Object::Reference(id) => vec![*id],
-                _ => vec![],
+            // /Annots 有三种合法形态：直接数组、指向数组的间接引用、单个注标字典；
+            // 数组元素既可以是间接引用，也可以内联字典。只认「直接数组 + 引用元素」
+            // 会让其它形态的印章整页丢失（导出 PDF 中全部印章消失）。
+            let mut annot_dicts: Vec<lopdf::Dictionary> = Vec::new();
+            let resolved_annots = match annots_obj {
+                lopdf::Object::Reference(id) => source.get_object(*id).ok(),
+                other => Some(other),
             };
+            match resolved_annots {
+                Some(lopdf::Object::Array(arr)) => {
+                    for item in arr.iter() {
+                        match item {
+                            lopdf::Object::Reference(id) => {
+                                if let Ok(d) = source.get_dictionary(*id) {
+                                    annot_dicts.push(d.clone());
+                                }
+                            }
+                            lopdf::Object::Dictionary(d) => annot_dicts.push(d.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+                Some(lopdf::Object::Dictionary(d)) => annot_dicts.push(d.clone()),
+                _ => {}
+            }
 
-            for (annot_idx, annot_id) in annot_refs.iter().enumerate() {
-                let annot_dict = match source.get_dictionary(*annot_id) {
-                    Ok(d) => d,
-                    Err(_) => continue,
-                };
-
+            for (annot_idx, annot_dict) in annot_dicts.iter().enumerate() {
                 // Skip hidden annotations (F bit 2 = Hidden)
-                if let Some(lopdf::Object::Integer(f)) = annot_dict.get(b"F").ok() {
-                    if *f & 2 != 0 { continue; }
+                if let Some(lopdf::Object::Integer(f)) = annot_lookup(source, annot_dict, b"F") {
+                    if f & 2 != 0 { continue; }
                 }
 
                 // Get /AP → /N (normal appearance)；兼容「外观状态字典」形态
@@ -5533,23 +5100,10 @@ fn extract_page_as_form_xobject(
                     None => continue,
                 };
 
-                // Get annotation Rect [x1 y1 x2 y2]
-                let rect: Vec<f32> = match annot_dict.get(b"Rect") {
-                    Ok(lopdf::Object::Array(arr)) => {
-                        arr.iter().filter_map(|o| match o {
-                            lopdf::Object::Real(f) => Some(*f),
-                            lopdf::Object::Integer(i) => Some(*i as f32),
-                            lopdf::Object::Reference(id) => {
-                                source.get_object(*id).ok().and_then(|obj| match obj {
-                                    lopdf::Object::Real(f) => Some(*f),
-                                    lopdf::Object::Integer(i) => Some(*i as f32),
-                                    _ => None,
-                                })
-                            }
-                            _ => None,
-                        }).collect()
-                    }
-                    _ => continue,
+                // Get annotation Rect [x1 y1 x2 y2]（数组/元素可为间接引用，缺失时看 /Parent）
+                let rect: Vec<f32> = match annot_lookup(source, annot_dict, b"Rect") {
+                    Some(obj) => parse_number_array(source, &obj),
+                    None => continue,
                 };
                 if rect.len() != 4 { continue; }
 
@@ -5580,29 +5134,16 @@ fn extract_page_as_form_xobject(
                 }
 
                 // Get the appearance BBox and Matrix from the deep-copied object
+                // （深拷贝后 BBox/Matrix 指向输出文档内的副本，须按 output_doc 解引用）
                 let (bbox, ap_matrix) = match output_doc.get_object(ap_xobj_id) {
                     Ok(lopdf::Object::Stream(s)) => {
-                        let bb = match s.dict.get(b"BBox") {
-                            Ok(lopdf::Object::Array(arr)) => {
-                                arr.iter().filter_map(|o| match o {
-                                    lopdf::Object::Real(f) => Some(*f),
-                                    lopdf::Object::Integer(i) => Some(*i as f32),
-                                    _ => None,
-                                }).collect()
-                            }
-                            _ => vec![],
-                        };
+                        let bb = s.dict.get(b"BBox").ok()
+                            .map(|o| parse_number_array(output_doc, o))
+                            .unwrap_or_default();
                         // Appearance Matrix [a b c d e f] — identity if absent
-                        let mat: Vec<f32> = match s.dict.get(b"Matrix") {
-                            Ok(lopdf::Object::Array(arr)) => {
-                                arr.iter().filter_map(|o| match o {
-                                    lopdf::Object::Real(f) => Some(*f),
-                                    lopdf::Object::Integer(i) => Some(*i as f32),
-                                    _ => None,
-                                }).collect()
-                            }
-                            _ => vec![],
-                        };
+                        let mat = s.dict.get(b"Matrix").ok()
+                            .map(|o| parse_number_array(output_doc, o))
+                            .unwrap_or_default();
                         (bb, mat)
                     }
                     _ => (vec![], vec![]),
@@ -5625,14 +5166,6 @@ fn extract_page_as_form_xobject(
                 let bh = by2 - by1;
                 if bw.abs() < 0.01 || bh.abs() < 0.01 { continue; }
 
-                // Build transform: Rect_mapping × Appearance_Matrix
-                // Rect_mapping maps BBox → Rect: [sx 0 0 sy tx ty]
-                // If appearance has /Matrix [a b c d e f], compose: Rect_mapping × Matrix
-                let sx = (rx2 - rx1) / bw;
-                let sy = (ry2 - ry1) / bh;
-                let tx = rx1 - sx * bx1;
-                let ty = ry1 - sy * by1;
-
                 let (ma, mb, mc, md, me, mf) = if ap_matrix.len() == 6 {
                     (ap_matrix[0], ap_matrix[1], ap_matrix[2],
                      ap_matrix[3], ap_matrix[4], ap_matrix[5])
@@ -5640,16 +5173,43 @@ fn extract_page_as_form_xobject(
                     (1.0, 0.0, 0.0, 1.0, 0.0, 0.0) // identity
                 };
 
-                // 最终 CTM = A × M（先应用外观 /Matrix，再把 BBox 映射到 Rect）：
-                // [x y 1] × M × A，展开后 b、c 分量交叉使用 sy、sx 缩放。
-                // 注意 b 用 sy、c 用 sx（等同 sy*mb / sx*mc）——写成 sx*mb / sy*mc
-                // 会在 /Matrix 含旋转且 Rect 非等比缩放时把印章翻转/错位。
-                let cm_a = sx * ma;
-                let cm_b = sy * mb;
-                let cm_c = sx * mc;
-                let cm_d = sy * md;
-                let cm_e = sx * me + tx;
-                let cm_f = sy * mf + ty;
+                // PDF 12.5.5：先按外观 /Matrix 变换 BBox，得到外观坐标系下的真实包围盒，
+                // 再把该包围盒映射到注标 Rect。直接拿未变换的 BBox 算缩放，/Matrix 带
+                // 旋转/斜切且 Rect 与 BBox 不等比时印章会翻转或偏移出可见区域。
+                let (tbx1, tby1, tbx2, tby2) = if ap_matrix.len() == 6 {
+                    let mut min_x = f32::INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for (x, y) in [(bx1, by1), (bx1, by2), (bx2, by1), (bx2, by2)] {
+                        let tx = ma * x + mc * y + me;
+                        let ty = mb * x + md * y + mf;
+                        min_x = min_x.min(tx);
+                        min_y = min_y.min(ty);
+                        max_x = max_x.max(tx);
+                        max_y = max_y.max(ty);
+                    }
+                    (min_x, min_y, max_x, max_y)
+                } else {
+                    (bx1, by1, bx2, by2)
+                };
+                let tw = tbx2 - tbx1;
+                let th = tby2 - tby1;
+                if tw.abs() < 0.01 || th.abs() < 0.01 { continue; }
+
+                // 最终变换 = M × S（先按 /Matrix 变换外观坐标，再把变换后的 BBox 映射到 Rect）。
+                // 行向量约定 [x y 1] × M × S，展开后：a=ma*sx、b=mb*sy、c=mc*sx、d=md*sy、
+                // e=me*sx+tx、f=mf*sy+ty。
+                let sx = (rx2 - rx1) / tw;
+                let sy = (ry2 - ry1) / th;
+                let tx = rx1 - sx * tbx1;
+                let ty = ry1 - sy * tby1;
+                let cm_a = ma * sx;
+                let cm_b = mb * sy;
+                let cm_c = mc * sx;
+                let cm_d = md * sy;
+                let cm_e = me * sx + tx;
+                let cm_f = mf * sy + ty;
 
                 // Use a unique prefix to avoid name collisions with existing XObjects
                 let annot_name = format!("__Annot{}", annot_idx);
@@ -5809,8 +5369,8 @@ fn build_nup_content_stream(
         // 报销单模式：纵向贴段顶、水平按 reimburse_align；常规模式：居中。
         // 「裁剪白边」开启时垂直贴顶 —— 但只对 90°/270° 旋转生效：
         // 与前端预览（layout.js `wrapTop = visH/2 - containedH/2`，未旋转时
-        // containedH == visH，公式恒为 0 即居中）及 printpdf 回退路径（build_page_ops
-        // 仅 reimburse_mode 顶对齐）保持一致。issue #38：#38 未旋转超长截图 +
+        // containedH == visH，公式恒为 0 即居中）保持一致。
+        // issue #38：#38 未旋转超长截图 +
         // 裁剪白边 + 放大时，旧逻辑强制顶对齐导致打印显示截图顶部 UI 而预览显示中部。
         let draw_w = vis_w * scale_x;
         let draw_h = vis_h * scale_y;
@@ -5995,18 +5555,28 @@ fn image_to_lopdf_xobject(
     }
 }
 
-/// Encode a DynamicImage to JPEG bytes with high quality (90) for print output.
-/// Uses JpegEncoder directly for explicit quality control (default write_to uses 75).
-/// For images with alpha (RGBA/La): composites onto white background then strips alpha,
-/// since JPEG doesn't support transparency. This prevents transparent areas from becoming black.
-#[allow(dead_code)]
-fn encode_image_to_jpeg_bytes(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
+/// 编码为 JPEG 字节（打印输出默认质量 90）。
+/// RGBA/La 先白底合成去透明（JPEG 不支持 alpha，透明区不能变黑）；
+/// 16 位 / 浮点等 JPEG 不支持的高精度格式先统一归一为 8 位。
+pub(crate) fn encode_image_to_jpeg_bytes(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
+    encode_jpeg_with_quality(img, 90)
+}
+
+/// 按指定质量编码 JPEG（预览等对体积敏感的场景用较低质量）。
+pub(crate) fn encode_jpeg_with_quality(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
     use image::codecs::jpeg::JpegEncoder;
 
-    // JPEG doesn't support alpha channels.
-    // For RGBA images: composite onto white background (transparent → white, not black).
+    // 8 位格式零拷贝；16 位 / 浮点等 JPEG 不支持的高精度格式先归一
+    let owned = match img {
+        image::DynamicImage::ImageRgb8(_)
+        | image::DynamicImage::ImageRgba8(_)
+        | image::DynamicImage::ImageLuma8(_)
+        | image::DynamicImage::ImageLumaA8(_) => None,
+        _ => Some(normalize_for_jpeg(img.clone())),
+    };
+    let normalized = owned.as_ref().unwrap_or(img);
     let rgb_buf;
-    let target: &image::DynamicImage = match img {
+    let target: &image::DynamicImage = match normalized {
         image::DynamicImage::ImageRgba8(buf) => {
             let w = buf.width();
             let h = buf.height();
@@ -6020,7 +5590,6 @@ fn encode_image_to_jpeg_bytes(img: &image::DynamicImage) -> Result<Vec<u8>, Stri
                     } else if a == 0 {
                         rgb.put_pixel(x, y, image::Rgb([255, 255, 255])); // white background
                     } else {
-                        // Alpha blend with white background
                         let r = ((px[0] as u32 * a + 255 * (255 - a)) / 255) as u8;
                         let g = ((px[1] as u32 * a + 255 * (255 - a)) / 255) as u8;
                         let b = ((px[2] as u32 * a + 255 * (255 - a)) / 255) as u8;
@@ -6047,55 +5616,14 @@ fn encode_image_to_jpeg_bytes(img: &image::DynamicImage) -> Result<Vec<u8>, Stri
             rgb_buf = image::DynamicImage::from(luma);
             &rgb_buf
         }
-        _ => img,
+        _ => normalized,
     };
 
-    let mut buf = std::io::Cursor::new(Vec::new());
-    let encoder = JpegEncoder::new_with_quality(&mut buf, 90);
+    let mut buf = Vec::new();
+    let encoder = JpegEncoder::new_with_quality(&mut buf, quality);
     target.write_with_encoder(encoder)
         .map_err(|e| format!("JPEG编码失败: {}", e))?;
-    Ok(buf.into_inner())
-}
-
-/// Encode a DynamicImage to raw RGB pixel bytes (for PNG encoding via lopdf FlateDecode).
-/// Strips alpha channel if present (composites onto white background).
-/// Returns (raw_pixels, num_components).
-#[allow(dead_code)]
-fn image_to_raw_rgb(img: &image::DynamicImage) -> (Vec<u8>, u8) {
-    match img {
-        image::DynamicImage::ImageRgba8(buf) => {
-            let w = buf.width() as usize;
-            let h = buf.height() as usize;
-            let mut rgb = Vec::with_capacity(w * h * 3);
-            for y in 0..h {
-                for x in 0..w {
-                    let px = buf.get_pixel(x as u32, y as u32);
-                    let a = px[3] as u32;
-                    if a == 255 {
-                        rgb.extend_from_slice(&[px[0], px[1], px[2]]);
-                    } else if a == 0 {
-                        rgb.extend_from_slice(&[255, 255, 255]);
-                    } else {
-                        let r = ((px[0] as u32 * a + 255 * (255 - a)) / 255) as u8;
-                        let g = ((px[1] as u32 * a + 255 * (255 - a)) / 255) as u8;
-                        let b = ((px[2] as u32 * a + 255 * (255 - a)) / 255) as u8;
-                        rgb.extend_from_slice(&[r, g, b]);
-                    }
-                }
-            }
-            (rgb, 3)
-        }
-        image::DynamicImage::ImageRgb8(buf) => {
-            (buf.as_raw().to_vec(), 3)
-        }
-        image::DynamicImage::ImageLuma8(buf) => {
-            (buf.as_raw().to_vec(), 1)
-        }
-        other => {
-            let rgb = other.to_rgb8();
-            (rgb.as_raw().to_vec(), 3)
-        }
-    }
+    Ok(buf)
 }
 
 /// Build a lopdf Image XObject from JPEG bytes using DCTDecode.
@@ -6136,7 +5664,7 @@ fn build_lopdf_jpeg_xobject(
 ///
 /// **Hybrid mode**: also handles image/OFD slots by encoding them as JPEG
 /// Image XObjects in the same lopdf document. PDF pages stay vector-sharp;
-/// image/OFD pages are embedded as high-quality JPEG. No printpdf involved.
+/// image/OFD pages are embedded as high-quality JPEG.
 fn generate_pdf_passthrough(
     request: &LayoutRenderRequest,
     output_path: &std::path::Path,
@@ -6151,9 +5679,8 @@ fn generate_pdf_passthrough(
     let mut output_doc = lopdf::Document::with_version("1.4");
     // lopdf 新建文档默认写「交叉引用流」（CrossReferenceStream，PDF 1.5 特性），
     // 而本文件头声明 1.4——声明与结构不符，只认经典 xref 表的老 RIP/老打印机
-    // 解析不了整个文件（丢元素甚至空白页，issue #46）。这里强制写经典 xref 表；
-    // printpdf 回退管道自身就是 1.3 + xref 表（printpdf 0.9 serialize.rs），两条
-    // 管道保持一致。
+    // 解析不了整个文件（丢元素甚至空白页，issue #46）。这里强制写经典 xref 表，
+    // 与 1.4 文件头及老设备兼容。
     output_doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
 
     // Cache loaded source PDFs by path
@@ -6161,6 +5688,13 @@ fn generate_pdf_passthrough(
     // Global ObjectId remapping: source (doc_path, ObjectId) → output ObjectId
     let mut global_id_maps: std::collections::HashMap<String, std::collections::HashMap<lopdf::ObjectId, lopdf::ObjectId>> =
         std::collections::HashMap::new();
+    // 跨页/多份复用：同一图片或同一 PDF 页只提取/编码一次，生成结果引用同一 XObject
+    let mut form_xobj_cache: std::collections::HashMap<(String, u32, Option<(TrimBox, u32, u32)>), (lopdf::ObjectId, f32, f32)> =
+        std::collections::HashMap::new();
+    let mut image_xobj_cache: std::collections::HashMap<(usize, i32), (lopdf::ObjectId, f32, f32)> =
+        std::collections::HashMap::new();
+    // 水印整份 PDF 只渲染/压缩一次
+    let mut watermark_xobj: Option<(lopdf::ObjectId, u32, u32)> = None;
 
     // Create the Pages tree object
     let pages_id = output_doc.new_object_id();
@@ -6254,37 +5788,41 @@ fn generate_pdf_passthrough(
                     Some(idx) => idx,
                     None => continue,
                 };
-
-                // Load source PDF (cached)
-                if !source_cache.contains_key(pdf_path) {
-                    let source = lopdf::Document::load(pdf_path)
-                        .map_err(|e| format!("加载源PDF失败 {}: {}", pdf_path, e))?;
-                    source_cache.insert(pdf_path.clone(), source);
-                    global_id_maps.insert(pdf_path.clone(), std::collections::HashMap::new());
-                }
-                let source = source_cache.get_mut(pdf_path).unwrap();
-                let id_map = global_id_maps.get_mut(pdf_path).unwrap();
-
-                // Find the source page ObjectId (lopdf uses 1-based page numbers)
-                let pages = source.get_pages();
-                let source_page_id = pages.get(&(page_idx_in_pdf + 1))
-                    .copied()
-                    .ok_or_else(|| format!("PDF页面{}不存在 (文件: {})", page_idx_in_pdf + 1, pdf_path))?;
-
-                // Extract as Form XObject (vector quality preserved).
                 // 白边裁剪开启时按前端传来的裁剪框做矢量裁切（整页 → 裁剪框）。
                 let trim = if request.settings.trim_white.unwrap_or(false) {
                     file.trim_box.map(|b| (b, file.ow, file.oh))
                 } else {
                     None
                 };
-                extract_page_as_form_xobject(
-                    source, source_page_id, &mut output_doc, id_map, trim
-                )?
+                let cache_key = (pdf_path.clone(), page_idx_in_pdf, trim);
+                if let Some(cached) = form_xobj_cache.get(&cache_key) {
+                    *cached
+                } else {
+                    // Load source PDF (cached)
+                    if !source_cache.contains_key(pdf_path) {
+                        let source = lopdf::Document::load(pdf_path)
+                            .map_err(|e| format!("加载源PDF失败 {}: {}", pdf_path, e))?;
+                        source_cache.insert(pdf_path.clone(), source);
+                        global_id_maps.insert(pdf_path.clone(), std::collections::HashMap::new());
+                    }
+                    let source = source_cache.get_mut(pdf_path).unwrap();
+                    let id_map = global_id_maps.get_mut(pdf_path).unwrap();
+
+                    // Find the source page ObjectId (lopdf uses 1-based page numbers)
+                    let pages = source.get_pages();
+                    let source_page_id = pages.get(&(page_idx_in_pdf + 1))
+                        .copied()
+                        .ok_or_else(|| format!("PDF页面{}不存在 (文件: {})", page_idx_in_pdf + 1, pdf_path))?;
+
+                    // Extract as Form XObject (vector quality preserved).
+                    let result = extract_page_as_form_xobject(
+                        source, source_page_id, &mut output_doc, id_map, trim
+                    )?;
+                    form_xobj_cache.insert(cache_key, result);
+                    result
+                }
             } else {
-                // Image/OFD path → encode as FlateDecode (lossless) Image XObject
-                // FlateDecode matches the original printpdf behavior — no JPEG quality loss.
-                // For a print-focused tool, text sharpness matters more than file size.
+                // Image/OFD path → encoded Image XObject
                 let source = match sources.get(file_idx).and_then(|s| s.as_ref()) {
                     Some(s) => s,
                     None => {
@@ -6298,11 +5836,20 @@ fn generate_pdf_passthrough(
                 } else {
                     None
                 };
-                match image_to_lopdf_xobject(source, slot.rotation, &mut output_doc, trim) {
-                    Ok(result) => result,
-                    Err(e) => {
-                        log::warn!("lopdf hybrid: image slot {} encode failed: {}, skipping", file_idx, e);
-                        continue;
+                let rot_key = ((slot.rotation % 360) + 360) % 360;
+                let cache_key = (file_idx, rot_key);
+                if let Some(cached) = image_xobj_cache.get(&cache_key) {
+                    *cached
+                } else {
+                    match image_to_lopdf_xobject(source, slot.rotation, &mut output_doc, trim) {
+                        Ok(result) => {
+                            image_xobj_cache.insert(cache_key, result);
+                            result
+                        }
+                        Err(e) => {
+                            log::warn!("lopdf hybrid: image slot {} encode failed: {}, skipping", file_idx, e);
+                            continue;
+                        }
                     }
                 }
             };
@@ -6529,124 +6076,128 @@ fn generate_pdf_passthrough(
         if request.settings.watermark {
             let wm_text = request.settings.watermark_text.clone().unwrap_or_default();
             if !wm_text.is_empty() {
-                let wm_color = request.settings.watermark_color.clone();
-                let wm_opacity = request.settings.watermark_opacity;
-                let wm_size = request.settings.watermark_size;
-                let wm_angle = request.settings.watermark_angle;
-                if let Some((png_bytes, _w, _h)) = render_watermark(&text_font, &wm_text, &wm_color, wm_opacity, wm_size, wm_angle) {
-                    match image::load_from_memory(&png_bytes) {
-                        Ok(rgba_img) => {
-                            let rgba_img = rgba_img.to_rgba8();
-                            let (w, h) = rgba_img.dimensions();
-                            let alpha_bytes: Vec<u8> = rgba_img.pixels().map(|p| p[3]).collect();
-                            let rgb_bytes: Vec<u8> = rgba_img.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
+                if watermark_xobj.is_none() {
+                    let wm_color = request.settings.watermark_color.clone();
+                    let wm_opacity = request.settings.watermark_opacity;
+                    let wm_size = request.settings.watermark_size;
+                    let wm_angle = request.settings.watermark_angle;
+                    if let Some((png_bytes, _w, _h)) = render_watermark(&text_font, &wm_text, &wm_color, wm_opacity, wm_size, wm_angle) {
+                        match image::load_from_memory(&png_bytes) {
+                            Ok(rgba_img) => {
+                                let rgba_img = rgba_img.to_rgba8();
+                                let (w, h) = rgba_img.dimensions();
+                                let alpha_bytes: Vec<u8> = rgba_img.pixels().map(|p| p[3]).collect();
+                                let rgb_bytes: Vec<u8> = rgba_img.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
 
-                            use lopdf::Dictionary as LopdfDict;
-                            let smask_dict = LopdfDict::from_iter(vec![
-                                ("Type", lopdf::Object::Name(b"XObject".to_vec())),
-                                ("Subtype", lopdf::Object::Name(b"Image".to_vec())),
-                                ("Width", lopdf::Object::Integer(w as i64)),
-                                ("Height", lopdf::Object::Integer(h as i64)),
-                                ("ColorSpace", lopdf::Object::Name(b"DeviceGray".to_vec())),
-                                ("BitsPerComponent", lopdf::Object::Integer(8)),
-                            ]);
-                            let smask_stream = lopdf::Stream::new(smask_dict, alpha_bytes).with_compression(true);
-                            let smask_id = output_doc.add_object(smask_stream);
+                                use lopdf::Dictionary as LopdfDict;
+                                let smask_dict = LopdfDict::from_iter(vec![
+                                    ("Type", lopdf::Object::Name(b"XObject".to_vec())),
+                                    ("Subtype", lopdf::Object::Name(b"Image".to_vec())),
+                                    ("Width", lopdf::Object::Integer(w as i64)),
+                                    ("Height", lopdf::Object::Integer(h as i64)),
+                                    ("ColorSpace", lopdf::Object::Name(b"DeviceGray".to_vec())),
+                                    ("BitsPerComponent", lopdf::Object::Integer(8)),
+                                ]);
+                                let smask_stream = lopdf::Stream::new(smask_dict, alpha_bytes).with_compression(true);
+                                let smask_id = output_doc.add_object(smask_stream);
 
-                            let img_dict = LopdfDict::from_iter(vec![
-                                ("Type", lopdf::Object::Name(b"XObject".to_vec())),
-                                ("Subtype", lopdf::Object::Name(b"Image".to_vec())),
-                                ("Width", lopdf::Object::Integer(w as i64)),
-                                ("Height", lopdf::Object::Integer(h as i64)),
-                                ("ColorSpace", lopdf::Object::Name(b"DeviceRGB".to_vec())),
-                                ("BitsPerComponent", lopdf::Object::Integer(8)),
-                                ("SMask", lopdf::Object::Reference(smask_id)),
-                            ]);
-                            let img_stream = lopdf::Stream::new(img_dict, rgb_bytes).with_compression(true);
-                            let wm_xobj_id = output_doc.add_object(img_stream);
-
-                            for slot_idx in filled_slot_indices.iter() {
-                                let slot_idx = *slot_idx;
-                                if slot_idx >= slot_positions.len() {
-                                    continue;
-                                }
-                                let slot = &slot_positions[slot_idx];
-                                let img_w_pt = w as f32 * 72.0 / RENDER_DPI as f32;
-                                let img_h_pt = h as f32 * 72.0 / RENDER_DPI as f32;
-                                let mut x_pt = slot.x_mm * MM_TO_PT + (slot.w_mm * MM_TO_PT - img_w_pt) / 2.0;
-                                let mut y_pt = slot.y_mm * MM_TO_PT + (slot.h_mm * MM_TO_PT - img_h_pt) / 2.0;
-
-                                // 报销单模式：发票纵向贴段顶、水平按 reimburse_align，水印须跟随图像中心而非 slot 中心，
-                                // 定位公式与 build_nup_content_stream 的 reimburse 分支一致
-                                if request.settings.reimburse_mode {
-                                    if let Some(fx_pos) = page_form_xobjs.iter().position(|(idx, _, _, _)| *idx == slot_idx) {
-                                        let (_, _, src_w_pt, src_h_pt) = &page_form_xobjs[fx_pos];
-                                        let adj = slot_adjustments.get(fx_pos);
-                                        let rot = adj.map(|a| ((a.rotation % 360) + 360) % 360).unwrap_or(0);
-                                        let (vis_w, vis_h) = if rot == 90 || rot == 270 { (*src_h_pt, *src_w_pt) } else { (*src_w_pt, *src_h_pt) };
-                                        let slot_w_pt = slot.w_mm * MM_TO_PT;
-                                        let slot_h_pt = slot.h_mm * MM_TO_PT;
-                                        let (mut scx, mut scy) = match request.settings.fit_mode.as_str() {
-                                            "fill" => (slot_w_pt / vis_w, slot_h_pt / vis_h),
-                                            "original" => (1.0, 1.0),
-                                            "custom" => {
-                                                let c = (slot_w_pt / vis_w).min(slot_h_pt / vis_h) * request.settings.custom_scale;
-                                                (c, c)
-                                            }
-                                            _ => {
-                                                let c = (slot_w_pt / vis_w).min(slot_h_pt / vis_h);
-                                                (c, c)
-                                            }
-                                        };
-                                        if let Some(a) = adj {
-                                            if a.scale != 1.0 { scx *= a.scale; scy *= a.scale; }
-                                        }
-                                        let draw_w = vis_w * scx;
-                                        let draw_h = vis_h * scy;
-                                        let mut ox = slot.x_mm * MM_TO_PT
-                                            + reimburse_align_offset(&request.settings, slot_w_pt, draw_w);
-                                        let mut oy = slot.y_mm * MM_TO_PT + (slot_h_pt - draw_h);
-                                        if let Some(a) = adj {
-                                            if a.offset_x != 0.0 { ox += a.offset_x * MM_TO_PT; }
-                                            if a.offset_y != 0.0 { oy -= a.offset_y * MM_TO_PT; }
-                                        }
-                                        x_pt = ox + (draw_w - img_w_pt) / 2.0;
-                                        y_pt = oy + (draw_h - img_h_pt) / 2.0;
-                                    }
-                                }
-
-                                use lopdf::content::Operation;
-                                let name = format!("Wm{}", page_idx * 100 + slot_idx);
-                                let mut wm_ops = Vec::new();
-                                wm_ops.push(Operation { operator: "q".into(), operands: vec![] });
-                                wm_ops.push(Operation { operator: "cm".into(), operands: vec![
-                                    lopdf::Object::Real(img_w_pt),
-                                    lopdf::Object::Real(0.0),
-                                    lopdf::Object::Real(0.0),
-                                    lopdf::Object::Real(img_h_pt),
-                                    lopdf::Object::Real(x_pt),
-                                    lopdf::Object::Real(y_pt),
-                                ]});
-                                wm_ops.push(Operation { operator: "Do".into(), operands: vec![
-                                    lopdf::Object::Name(name.clone().into_bytes()),
-                                ]});
-                                wm_ops.push(Operation { operator: "Q".into(), operands: vec![] });
-
-                                let wm_content = lopdf::content::Content { operations: wm_ops };
-                                if let Ok(wm_bytes) = wm_content.encode() {
-                                    if !content_bytes.is_empty() {
-                                        content_bytes.push(b'\n');
-                                    }
-                                    content_bytes.extend_from_slice(&wm_bytes);
-                                    xobj_names.push((name.into_bytes(), wm_xobj_id));
-                                }
+                                let img_dict = LopdfDict::from_iter(vec![
+                                    ("Type", lopdf::Object::Name(b"XObject".to_vec())),
+                                    ("Subtype", lopdf::Object::Name(b"Image".to_vec())),
+                                    ("Width", lopdf::Object::Integer(w as i64)),
+                                    ("Height", lopdf::Object::Integer(h as i64)),
+                                    ("ColorSpace", lopdf::Object::Name(b"DeviceRGB".to_vec())),
+                                    ("BitsPerComponent", lopdf::Object::Integer(8)),
+                                    ("SMask", lopdf::Object::Reference(smask_id)),
+                                ]);
+                                let img_stream = lopdf::Stream::new(img_dict, rgb_bytes).with_compression(true);
+                                let wm_xobj_id = output_doc.add_object(img_stream);
+                                watermark_xobj = Some((wm_xobj_id, w, h));
                             }
-                            log::info!("lopdf hybrid: page {} watermark added", page_idx);
-                        }
-                        Err(e) => {
-                            log::warn!("lopdf hybrid: page {} watermark decode failed: {}", page_idx, e);
+                            Err(e) => {
+                                log::warn!("lopdf hybrid: page {} watermark decode failed: {}", page_idx, e);
+                            }
                         }
                     }
+                }
+                if let Some((wm_xobj_id, w, h)) = watermark_xobj {
+                    for slot_idx in filled_slot_indices.iter() {
+                        let slot_idx = *slot_idx;
+                        if slot_idx >= slot_positions.len() {
+                            continue;
+                        }
+                        let slot = &slot_positions[slot_idx];
+                        let img_w_pt = w as f32 * 72.0 / RENDER_DPI as f32;
+                        let img_h_pt = h as f32 * 72.0 / RENDER_DPI as f32;
+                        let mut x_pt = slot.x_mm * MM_TO_PT + (slot.w_mm * MM_TO_PT - img_w_pt) / 2.0;
+                        let mut y_pt = slot.y_mm * MM_TO_PT + (slot.h_mm * MM_TO_PT - img_h_pt) / 2.0;
+
+                        // 报销单模式：发票纵向贴段顶、水平按 reimburse_align，水印须跟随图像中心而非 slot 中心，
+                        // 定位公式与 build_nup_content_stream 的 reimburse 分支一致
+                        if request.settings.reimburse_mode {
+                            if let Some(fx_pos) = page_form_xobjs.iter().position(|(idx, _, _, _)| *idx == slot_idx) {
+                                let (_, _, src_w_pt, src_h_pt) = &page_form_xobjs[fx_pos];
+                                let adj = slot_adjustments.get(fx_pos);
+                                let rot = adj.map(|a| ((a.rotation % 360) + 360) % 360).unwrap_or(0);
+                                let (vis_w, vis_h) = if rot == 90 || rot == 270 { (*src_h_pt, *src_w_pt) } else { (*src_w_pt, *src_h_pt) };
+                                let slot_w_pt = slot.w_mm * MM_TO_PT;
+                                let slot_h_pt = slot.h_mm * MM_TO_PT;
+                                let (mut scx, mut scy) = match request.settings.fit_mode.as_str() {
+                                    "fill" => (slot_w_pt / vis_w, slot_h_pt / vis_h),
+                                    "original" => (1.0, 1.0),
+                                    "custom" => {
+                                        let c = (slot_w_pt / vis_w).min(slot_h_pt / vis_h) * request.settings.custom_scale;
+                                        (c, c)
+                                    }
+                                    _ => {
+                                        let c = (slot_w_pt / vis_w).min(slot_h_pt / vis_h);
+                                        (c, c)
+                                    }
+                                };
+                                if let Some(a) = adj {
+                                    if a.scale != 1.0 { scx *= a.scale; scy *= a.scale; }
+                                }
+                                let draw_w = vis_w * scx;
+                                let draw_h = vis_h * scy;
+                                let mut ox = slot.x_mm * MM_TO_PT
+                                    + reimburse_align_offset(&request.settings, slot_w_pt, draw_w);
+                                let mut oy = slot.y_mm * MM_TO_PT + (slot_h_pt - draw_h);
+                                if let Some(a) = adj {
+                                    if a.offset_x != 0.0 { ox += a.offset_x * MM_TO_PT; }
+                                    if a.offset_y != 0.0 { oy -= a.offset_y * MM_TO_PT; }
+                                }
+                                x_pt = ox + (draw_w - img_w_pt) / 2.0;
+                                y_pt = oy + (draw_h - img_h_pt) / 2.0;
+                            }
+                        }
+
+                        use lopdf::content::Operation;
+                        let name = format!("Wm{}", page_idx * 100 + slot_idx);
+                        let mut wm_ops = Vec::new();
+                        wm_ops.push(Operation { operator: "q".into(), operands: vec![] });
+                        wm_ops.push(Operation { operator: "cm".into(), operands: vec![
+                            lopdf::Object::Real(img_w_pt),
+                            lopdf::Object::Real(0.0),
+                            lopdf::Object::Real(0.0),
+                            lopdf::Object::Real(img_h_pt),
+                            lopdf::Object::Real(x_pt),
+                            lopdf::Object::Real(y_pt),
+                        ]});
+                        wm_ops.push(Operation { operator: "Do".into(), operands: vec![
+                            lopdf::Object::Name(name.clone().into_bytes()),
+                        ]});
+                        wm_ops.push(Operation { operator: "Q".into(), operands: vec![] });
+
+                        let wm_content = lopdf::content::Content { operations: wm_ops };
+                        if let Ok(wm_bytes) = wm_content.encode() {
+                            if !content_bytes.is_empty() {
+                                content_bytes.push(b'\n');
+                            }
+                            content_bytes.extend_from_slice(&wm_bytes);
+                            xobj_names.push((name.into_bytes(), wm_xobj_id));
+                        }
+                    }
+                    log::info!("lopdf hybrid: page {} watermark added", page_idx);
                 }
             }
         }
@@ -6820,19 +6371,21 @@ fn generate_pdf_passthrough(
     ]));
     output_doc.trailer.set("Root", lopdf::Object::Reference(catalog_id));
 
-    // Save
+    // Save (stream directly to disk, avoiding a full-size intermediate Vec copy)
     if let Some(ref cb) = &on_progress {
         cb("save", 0, 1);
     }
-    let mut pdf_buf = Vec::new();
-    output_doc.save_to(&mut pdf_buf)
-        .map_err(|e| format!("PDF保存失败: {}", e))?;
     // Ensure parent directory exists (e.g. temp dir may not be created yet)
     if let Some(parent) = output_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(output_path, &pdf_buf)
-        .map_err(|e| format!("写入文件失败: {}", e))?;
+    let out_file = std::fs::File::create(output_path)
+        .map_err(|e| format!("创建文件失败: {}", e))?;
+    let mut writer = std::io::BufWriter::new(out_file);
+    output_doc.save_to(&mut writer)
+        .map_err(|e| format!("PDF保存失败: {}", e))?;
+    use std::io::Write;
+    writer.flush().map_err(|e| format!("写入文件失败: {}", e))?;
     if let Some(ref cb) = &on_progress {
         cb("save", 1, 1);
     }
@@ -6870,62 +6423,54 @@ fn flatten_pdf_to_raster(
     dpi: u32,
     on_progress: Option<&ProgressFn>,
 ) -> Result<(), String> {
-    use base64::Engine;
-
     let pdf_bytes = std::fs::read(path).map_err(|e| format!("兼容模式：读取 PDF 失败: {}", e))?;
     let page_cb = on_progress.map(|f| move |cur: u32, total: u32| f("flatten", cur, total));
-    let pages = crate::pdfium_print::render_pdf_to_images(
-        &pdf_bytes,
-        dpi,
-        page_cb.as_ref().map(|c| c as &dyn Fn(u32, u32)),
-    )
-    .map_err(|e| format!("兼容模式：PDFium 渲染失败（需先下载 PDFium 组件）: {}", e))?;
-    if pages.is_empty() {
-        return Err("兼容模式：没有可栅格化的页面".to_string());
-    }
 
     let mut doc = lopdf::Document::with_version("1.4");
     doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
     let pages_id = doc.new_object_id();
     let mut kid_ids: Vec<lopdf::ObjectId> = Vec::new();
 
-    for page in &pages {
-        // render_pdf_to_images 返回白底 PNG dataURL，转 JPEG 嵌入（位图页无透明通道）
-        let b64 = page.image_data_url.split(',').nth(1).unwrap_or("");
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| format!("兼容模式：解码第 {} 页渲染结果失败: {}", page.index + 1, e))?;
-        let img = image::load_from_memory(&png)
-            .map_err(|e| format!("兼容模式：解析第 {} 页渲染结果失败: {}", page.index + 1, e))?;
-        // 页面尺寸按渲染 DPI 折算 pt，与原页面等大
-        let w_pt = page.width as f32 * 72.0 / dpi as f32;
-        let h_pt = page.height as f32 * 72.0 / dpi as f32;
+    crate::pdfium_print::render_pdf_pages_stream(
+        &pdf_bytes,
+        dpi,
+        None,
+        page_cb.as_ref().map(|c| c as &dyn Fn(u32, u32)),
+        |page| {
+            let w_pt = page.width as f32 * 72.0 / dpi as f32;
+            let h_pt = page.height as f32 * 72.0 / dpi as f32;
+            let jpeg_bytes = encode_image_to_jpeg_bytes(&image::DynamicImage::ImageRgba8(page.image))?;
+            let xobj_id = build_lopdf_jpeg_xobject(&mut doc, &jpeg_bytes, page.width, page.height);
+            let content = format!("q {:.4} 0 0 {:.4} 0 0 cm /Im0 Do Q", w_pt, h_pt);
+            let content_id = doc.add_object(lopdf::Object::Stream(
+                lopdf::Stream::new(lopdf::Dictionary::new(), content.into_bytes()).with_compression(true),
+            ));
 
-        let jpeg_bytes = encode_image_to_jpeg_bytes(&img)?;
-        let xobj_id = build_lopdf_jpeg_xobject(&mut doc, &jpeg_bytes, page.width, page.height);
-        let content = format!("q {:.4} 0 0 {:.4} 0 0 cm /Im0 Do Q", w_pt, h_pt);
-        let content_id = doc.add_object(lopdf::Object::Stream(
-            lopdf::Stream::new(lopdf::Dictionary::new(), content.into_bytes()).with_compression(true),
-        ));
+            let mut xobjects = lopdf::Dictionary::new();
+            xobjects.set("Im0", lopdf::Object::Reference(xobj_id));
+            let mut resources = lopdf::Dictionary::new();
+            resources.set("XObject", lopdf::Object::Dictionary(xobjects));
 
-        let mut xobjects = lopdf::Dictionary::new();
-        xobjects.set("Im0", lopdf::Object::Reference(xobj_id));
-        let mut resources = lopdf::Dictionary::new();
-        resources.set("XObject", lopdf::Object::Dictionary(xobjects));
+            let page_dict = lopdf::Dictionary::from_iter(vec![
+                ("Type", lopdf::Object::Name(b"Page".to_vec())),
+                ("Parent", lopdf::Object::Reference(pages_id)),
+                ("MediaBox", lopdf::Object::Array(vec![
+                    lopdf::Object::Real(0.0),
+                    lopdf::Object::Real(0.0),
+                    lopdf::Object::Real(w_pt),
+                    lopdf::Object::Real(h_pt),
+                ])),
+                ("Resources", lopdf::Object::Dictionary(resources)),
+                ("Contents", lopdf::Object::Reference(content_id)),
+            ]);
+            kid_ids.push(doc.add_object(lopdf::Object::Dictionary(page_dict)));
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("兼容模式：PDFium 渲染失败（需先下载 PDFium 组件）: {}", e))?;
 
-        let page_dict = lopdf::Dictionary::from_iter(vec![
-            ("Type", lopdf::Object::Name(b"Page".to_vec())),
-            ("Parent", lopdf::Object::Reference(pages_id)),
-            ("MediaBox", lopdf::Object::Array(vec![
-                lopdf::Object::Real(0.0),
-                lopdf::Object::Real(0.0),
-                lopdf::Object::Real(w_pt),
-                lopdf::Object::Real(h_pt),
-            ])),
-            ("Resources", lopdf::Object::Dictionary(resources)),
-            ("Contents", lopdf::Object::Reference(content_id)),
-        ]);
-        kid_ids.push(doc.add_object(lopdf::Object::Dictionary(page_dict)));
+    if kid_ids.is_empty() {
+        return Err("兼容模式：没有可栅格化的页面".to_string());
     }
 
     let pages_dict = lopdf::Dictionary::from_iter(vec![
@@ -6942,10 +6487,14 @@ fn flatten_pdf_to_raster(
     ]));
     doc.trailer.set("Root", lopdf::Object::Reference(catalog_id));
 
-    let mut buf = Vec::new();
-    doc.save_to(&mut buf).map_err(|e| format!("兼容模式：保存位图 PDF 失败: {}", e))?;
-    std::fs::write(path, &buf).map_err(|e| format!("兼容模式：写入文件失败: {}", e))?;
-    log::info!("兼容模式：已栅格化 {} 页 @ {}dpi，输出 {} bytes", pages.len(), dpi, buf.len());
+    let out_file = std::fs::File::create(path)
+        .map_err(|e| format!("兼容模式：写入文件失败: {}", e))?;
+    let mut writer = std::io::BufWriter::new(out_file);
+    doc.save_to(&mut writer)
+        .map_err(|e| format!("兼容模式：保存位图 PDF 失败: {}", e))?;
+    use std::io::Write;
+    writer.flush().map_err(|e| format!("兼容模式：写入文件失败: {}", e))?;
+    log::info!("兼容模式：已栅格化 {} 页 @ {}dpi", kid_ids.len(), dpi);
     Ok(())
 }
 
@@ -7078,39 +6627,6 @@ fn build_paste_sheet_ops_lopdf(geom: &PasteSheetGeom) -> Option<lopdf::content::
 
     ops.push(Operation { operator: "Q".into(), operands: vec![] });
     Some(lopdf::content::Content { operations: ops })
-}
-
-/// 粘贴单矢量线（printpdf 回退路径）——同一套几何，用 Unknown 原样下发 PDF 算子。
-fn build_paste_sheet_ops_printpdf(geom: &PasteSheetGeom) -> Vec<printpdf::Op> {
-    use printpdf::DictItem as DI;
-    let mut ops = Vec::new();
-    let raw = |key: &str, value: Vec<DI>| printpdf::Op::Unknown { key: key.into(), value };
-
-    ops.push(printpdf::Op::SaveGraphicsState);
-    ops.push(raw("w", vec![DI::Real(0.75)]));
-    ops.push(raw("G", vec![DI::Real(0.2)]));
-
-    if let Some(y) = geom.bind_y {
-        ops.push(raw("m", vec![DI::Real(0.0), DI::Real(y)]));
-        ops.push(raw("l", vec![DI::Real(geom.page_w), DI::Real(y)]));
-        ops.push(raw("S", vec![]));
-    }
-    if let Some(t) = &geom.sig {
-        ops.push(raw("re", vec![
-            DI::Real(t.x0), DI::Real(t.y0), DI::Real(t.x1 - t.x0), DI::Real(t.y1 - t.y0),
-        ]));
-        ops.push(raw("S", vec![]));
-        for x in &t.col_edges {
-            ops.push(raw("m", vec![DI::Real(*x), DI::Real(t.y0)]));
-            ops.push(raw("l", vec![DI::Real(*x), DI::Real(t.y1)]));
-            ops.push(raw("S", vec![]));
-        }
-        ops.push(raw("m", vec![DI::Real(t.x0), DI::Real(t.mid_y)]));
-        ops.push(raw("l", vec![DI::Real(t.x1), DI::Real(t.mid_y)]));
-        ops.push(raw("S", vec![]));
-    }
-    ops.push(printpdf::Op::RestoreGraphicsState);
-    ops
 }
 
 /// 把若干「等宽单元格内的居中文字」渲染成一条透明底 PNG。
@@ -7752,5 +7268,261 @@ mod image_xobject_tests {
         let mut doc = lopdf::Document::with_version("1.4");
         let (id, _, _) = image_to_lopdf_xobject(&ImageSource::Decoded(rgb), 0, &mut doc, None).unwrap();
         assert_eq!(xobject_color_space(&doc, id), "DeviceRGB");
+    }
+}
+
+#[cfg(test)]
+mod annotation_tests {
+    use super::*;
+
+    /// issue #72：/Annots 为间接数组、/AP /N 为外观状态字典时，印章外观仍需烘焙进
+    /// Form XObject（旧逻辑把间接数组当单个注标、把状态字典当无效外观，印章整页消失）
+    #[test]
+    fn test_bake_annotation_from_indirect_annots_and_state_dict() {
+        use lopdf::{dictionary, Object, Stream};
+        let mut src = lopdf::Document::with_version("1.4");
+        let ap = src.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            },
+            b"0 0 1 rg 0 0 100 100 re f".to_vec(),
+        ));
+        let states = src.add_object(dictionary! { "n0" => Object::Reference(ap) });
+        let annot = src.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Stamp",
+            "Rect" => vec![10.into(), 10.into(), 110.into(), 110.into()],
+            "F" => 4,
+            "AS" => "n0",
+            "AP" => dictionary! { "N" => Object::Reference(states) },
+        });
+        let annots = src.add_object(vec![Object::Reference(annot)]);
+        let content = src.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let pages = src.new_object_id();
+        let page = src.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages),
+            "Contents" => Object::Reference(content),
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Annots" => Object::Reference(annots),
+        });
+        src.objects.insert(pages, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page)],
+            "Count" => 1,
+        }));
+        let catalog = src.add_object(dictionary! { "Type" => "Catalog", "Pages" => Object::Reference(pages) });
+        src.trailer.set("Root", catalog);
+
+        let mut out = lopdf::Document::with_version("1.4");
+        let mut id_map = std::collections::HashMap::new();
+        let (xobj_id, _, _) = extract_page_as_form_xobject(&src, page, &mut out, &mut id_map, None).unwrap();
+        let stream = out.get_object(xobj_id).unwrap().as_stream().unwrap();
+        let content = stream.get_plain_content().unwrap();
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains("/__Annot0 Do"), "注标未被绘制: {}", text);
+        let res = match stream.dict.get(b"Resources").unwrap() {
+            Object::Dictionary(d) => d,
+            Object::Reference(id) => out.get_dictionary(*id).unwrap(),
+            _ => panic!("Resources 不是字典"),
+        };
+        let xobjs = match res.get(b"XObject").unwrap() {
+            Object::Dictionary(d) => d,
+            Object::Reference(id) => out.get_dictionary(*id).unwrap(),
+            _ => panic!("XObject 不是字典"),
+        };
+        assert!(xobjs.get(b"__Annot0").is_ok(), "注标外观未注册进资源字典");
+    }
+
+    /// 取提取结果中 `/__AnnotN Do` 前一条 `q ... cm` 的 6 个矩阵分量（测试页无旋转/裁剪）
+    fn annot_cm(content_text: &str, idx: usize) -> Vec<f32> {
+        let marker = format!("/__Annot{} Do", idx);
+        let pos = content_text.find(&marker)
+            .unwrap_or_else(|| panic!("未找到 {}: {}", marker, content_text));
+        let head = &content_text[..pos];
+        let cm_pos = head.rfind(" cm").expect("未找到 cm");
+        let mut nums: Vec<f32> = head[..cm_pos]
+            .split_whitespace()
+            .rev()
+            .take(6)
+            .map(|s| s.parse::<f32>().expect("cm 分量解析失败"))
+            .collect();
+        nums.reverse();
+        assert_eq!(nums.len(), 6, "cm 分量不足: {}", content_text);
+        nums
+    }
+
+    /// issue #72：/Rect 为间接引用 + 外观 /Matrix 带旋转（BBox 与 Rect 不等比）
+    /// 时，按 PDF 12.5.5 先把 BBox 经 /Matrix 变换再映射到 Rect，四个角点应恰好落满 Rect
+    #[test]
+    fn test_bake_stamp_with_indirect_rect_and_rotated_matrix_fits_rect() {
+        use lopdf::{dictionary, Object, Stream};
+        let mut src = lopdf::Document::with_version("1.4");
+        let ap = src.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 50.into()],
+                "Matrix" => vec![0.into(), 1.into(), (-1).into(), 0.into(), 0.into(), 0.into()],
+            },
+            b"0 0 1 rg 0 0 100 50 re f".to_vec(),
+        ));
+        let rect = src.add_object(vec![10.into(), 10.into(), 60.into(), 210.into()]);
+        let annot = src.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Stamp",
+            "Rect" => Object::Reference(rect),
+            "F" => 4,
+            "AP" => dictionary! { "N" => Object::Reference(ap) },
+        });
+        let content = src.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let pages = src.new_object_id();
+        let page = src.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages),
+            "Contents" => Object::Reference(content),
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Annots" => vec![Object::Reference(annot)],
+        });
+        src.objects.insert(pages, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page)],
+            "Count" => 1,
+        }));
+        let catalog = src.add_object(dictionary! { "Type" => "Catalog", "Pages" => Object::Reference(pages) });
+        src.trailer.set("Root", catalog);
+
+        let mut out = lopdf::Document::with_version("1.4");
+        let mut id_map = std::collections::HashMap::new();
+        let (xobj_id, _, _) = extract_page_as_form_xobject(&src, page, &mut out, &mut id_map, None).unwrap();
+        let content = out.get_object(xobj_id).unwrap().as_stream().unwrap().get_plain_content().unwrap();
+        let text = String::from_utf8_lossy(&content);
+        let cm = annot_cm(&text, 0);
+        let (a, b, c, d, e, f) = (cm[0], cm[1], cm[2], cm[3], cm[4], cm[5]);
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for (x, y) in [(0.0f32, 0.0f32), (100.0, 0.0), (0.0, 50.0), (100.0, 50.0)] {
+            xs.push(a * x + c * y + e);
+            ys.push(b * x + d * y + f);
+        }
+        let (min_x, max_x) = xs.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(mn, mx), v| (mn.min(*v), mx.max(*v)));
+        let (min_y, max_y) = ys.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(mn, mx), v| (mn.min(*v), mx.max(*v)));
+        assert!((min_x - 10.0).abs() < 0.01 && (max_x - 60.0).abs() < 0.01, "X 未落满 Rect: {}..{} content={}", min_x, max_x, text);
+        assert!((min_y - 10.0).abs() < 0.01 && (max_y - 210.0).abs() < 0.01, "Y 未落满 Rect: {}..{} content={}", min_y, max_y, text);
+    }
+
+    /// AcroForm 字段/控件拆分写法：注标本身只有 /Parent，/AP 与 /Rect 在父字段上
+    #[test]
+    fn test_bake_widget_annotation_inherits_ap_and_rect_from_parent() {
+        use lopdf::{dictionary, Object, Stream};
+        let mut src = lopdf::Document::with_version("1.4");
+        let ap = src.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            },
+            b"0 0 1 rg 0 0 10 10 re f".to_vec(),
+        ));
+        let parent = src.add_object(dictionary! {
+            "FT" => "Sig",
+            "Rect" => vec![20.into(), 20.into(), 120.into(), 120.into()],
+            "AP" => dictionary! { "N" => Object::Reference(ap) },
+        });
+        let annot = src.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Parent" => Object::Reference(parent),
+            "F" => 4,
+        });
+        let content = src.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let pages = src.new_object_id();
+        let page = src.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages),
+            "Contents" => Object::Reference(content),
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Annots" => vec![Object::Reference(annot)],
+        });
+        src.objects.insert(pages, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page)],
+            "Count" => 1,
+        }));
+        let catalog = src.add_object(dictionary! { "Type" => "Catalog", "Pages" => Object::Reference(pages) });
+        src.trailer.set("Root", catalog);
+
+        let mut out = lopdf::Document::with_version("1.4");
+        let mut id_map = std::collections::HashMap::new();
+        let (xobj_id, _, _) = extract_page_as_form_xobject(&src, page, &mut out, &mut id_map, None).unwrap();
+        let text = String::from_utf8_lossy(&out.get_object(xobj_id).unwrap().as_stream().unwrap().get_plain_content().unwrap()).to_string();
+        assert!(text.contains("/__Annot0 Do"), "父字段上的注标未被烘焙: {}", text);
+        let cm = annot_cm(&text, 0);
+        assert!((cm[4] - 20.0).abs() < 0.01 && (cm[5] - 20.0).abs() < 0.01, "Rect 未从 Parent 继承: {:?}", cm);
+    }
+
+    /// 外观状态字典无 /AS 时优先选内容非空的外观流（Off 空流不能把印章画成空白）
+    #[test]
+    fn test_bake_annotation_skips_empty_state_appearance() {
+        use lopdf::{dictionary, Object, Stream};
+        let mut src = lopdf::Document::with_version("1.4");
+        let empty = src.add_object(Stream::new(dictionary! {}, b"".to_vec()));
+        let ap = src.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            },
+            b"0 0 1 rg 0 0 10 10 re f".to_vec(),
+        ));
+        let states = src.add_object(dictionary! {
+            "Off" => Object::Reference(empty),
+            "On" => Object::Reference(ap),
+        });
+        let annot = src.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Stamp",
+            "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "F" => 4,
+            "AP" => dictionary! { "N" => Object::Reference(states) },
+        });
+        let content = src.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let pages = src.new_object_id();
+        let page = src.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages),
+            "Contents" => Object::Reference(content),
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Annots" => vec![Object::Reference(annot)],
+        });
+        src.objects.insert(pages, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page)],
+            "Count" => 1,
+        }));
+        let catalog = src.add_object(dictionary! { "Type" => "Catalog", "Pages" => Object::Reference(pages) });
+        src.trailer.set("Root", catalog);
+
+        let mut out = lopdf::Document::with_version("1.4");
+        let mut id_map = std::collections::HashMap::new();
+        let (xobj_id, _, _) = extract_page_as_form_xobject(&src, page, &mut out, &mut id_map, None).unwrap();
+        let stream = out.get_object(xobj_id).unwrap().as_stream().unwrap();
+        let text = String::from_utf8_lossy(&stream.get_plain_content().unwrap()).to_string();
+        assert!(text.contains("/__Annot0 Do"), "注标未被绘制: {}", text);
+        let res = match stream.dict.get(b"Resources").unwrap() {
+            Object::Dictionary(d) => d,
+            Object::Reference(id) => out.get_dictionary(*id).unwrap(),
+            _ => panic!("Resources 不是字典"),
+        };
+        let xobjs = match res.get(b"XObject").unwrap() {
+            Object::Dictionary(d) => d,
+            Object::Reference(id) => out.get_dictionary(*id).unwrap(),
+            _ => panic!("XObject 不是字典"),
+        };
+        let ap_id = xobjs.get(b"__Annot0").unwrap().as_reference().unwrap();
+        let ap_content = out.get_object(ap_id).unwrap().as_stream().unwrap().get_plain_content().unwrap();
+        assert!(!ap_content.is_empty(), "选中了空的 Off 外观流");
     }
 }

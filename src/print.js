@@ -43,9 +43,17 @@ function _cacheComparable(req) {
     if (!(k in _cacheIgnore)) settings[k] = req.settings[k];
   }
   var out = {};
-  for (var key in req) out[key] = req[key];
+  for (var key in req) {
+    if (key === '_specKeys') continue;
+    out[key] = req[key];
+  }
   out.settings = settings;
   return out;
+}
+
+// 仅下发 Rust 认识的字段：_specKeys 只给前端清晰度体检反查用，不随请求跨 IPC
+function toIpcRequest(req) {
+  return { files: req.files, pages: req.pages, settings: req.settings };
 }
 function canUseCachedPdf(currentRequest) {
   if (!_lastLayoutRequest || !_lastPdfPath) return false;
@@ -153,7 +161,8 @@ function buildLayoutRequest(files, settings, pageRange, opts) {
       // PDF pages have _pdfPath; OFD pages have type='ofd' even with _filePath
       if (fileObj._pdfPath) {
         spec.sourceType = 'pdf-page';
-        spec.dataUrl = fileObj.previewUrl || '';
+        // 直通/光栅回退都按 pdfPath 读取原件，预览 dataUrl 不再随请求传输
+        spec.dataUrl = '';
         spec.filePath = null;
       } else if (fileObj.type === 'ofd') {
         spec.sourceType = 'ofd-page';
@@ -177,7 +186,7 @@ function buildLayoutRequest(files, settings, pageRange, opts) {
       // PDF 直通路径用它做矢量裁切——否则矢量直通会嵌入整页原件，
       // 出现"预览裁了白边、打印没裁"。
       // 注意：图片文件 ow/oh 是原图尺寸，而 trimmedBox 基于预览缩略图
-      //（THUMB_MAX_DIM=600）坐标——须换算到原图坐标，Rust 读全分辨率原图
+      //（THUMB_MAX_DIM=1600）坐标——须换算到原图坐标，Rust 读全分辨率原图
       // 才能对齐；PDF/OFD 页面 ow/oh 即渲染位图尺寸，无需换算。
       if (fileObj.trimmedBox) {
         var tb = fileObj.trimmedBox;
@@ -315,17 +324,34 @@ async function doPrint() {
   if (printMode === 'confirm') {
     showPrintConfirm(files, s);
   } else if (printMode === 'pdfium') {
+    warnDuplexSeparators(files, s);
     await doPdfiumPrint(files, s);
   } else if (printMode === 'pdf') {
     // PDF 阅读器模式通过 ShellExecute printto 委托系统默认 PDF 阅读器打印,
     // Edge/Chrome 内置查看器不支持 printto 指定打印机,会 fallback 到 print 动词使用系统默认打印机。
-    // 当用户选了具体打印机时提示,引导改用 PDFium 静默打印。
-    if (s.printerName) {
-      toast('PDF阅读器模式可能无法切换打印机,建议改用「静默打印(PDFium)」');
+    // 双面设置同理无法下发，勾选了也控制不了。
+    if (s.duplex || s.printerName) {
+      toast(s.duplex
+        ? 'PDF阅读器模式无法控制双面打印，建议改用「静默打印(PDFium)」'
+        : 'PDF阅读器模式可能无法切换打印机,建议改用「静默打印(PDFium)」');
     }
     await doPdfReaderPrint(files, s);
   } else {
+    warnDuplexSeparators(files, s);
     await doSumatraPrint(files, s);
+  }
+}
+
+/**
+ * 双面 + 逐份会按源文件插入空白分隔页，让每份发票从新纸正面开始。
+ * 静默打印没有确认框，这里明确告知，避免用户以为「双面没生效」。
+ */
+function warnDuplexSeparators(files, s) {
+  if (!(s.duplex && s.collate)) return;
+  var pages = buildPages(files, s);
+  var sepPages = padDuplexSeparators(pages).length - pages.length;
+  if (sepPages > 0) {
+    toast('双面 + 逐份：已插入 ' + sepPages + ' 个空白页，每份从新纸正面开始（需连续双面可关闭「逐份打印」）');
   }
 }
 
@@ -446,7 +472,7 @@ async function doSumatraPrint(files, s) {
       var tempDir = await invoke('get_temp_dir');
       var outputPath = tempDir + '\\ticketchan_print_output.pdf';
       var result = await invoke('generate_pdf_from_layout', {
-        request: currentRequest,
+        request: toIpcRequest(currentRequest),
         outputPath: outputPath,
         directPrint: false,
         printerName: null,
@@ -549,7 +575,7 @@ async function doPdfiumPrint(files, s) {
     if (isTauri && invoke) {
       document.getElementById('loadingText').textContent = '正在生成PDF并渲染...';
       var result = await invoke('pdfium_vector_print', {
-        request: layoutReq,
+        request: toIpcRequest(layoutReq),
         printerName: s.printerName || null,
         copies: s.copies || 1,
         duplex: s.duplex || false,
@@ -613,7 +639,7 @@ async function doPdfReaderPrint(files, s) {
       var tempDir = await invoke('get_temp_dir');
       var outputPath = tempDir + '\\ticketchan_print_output.pdf';
       var result = await invoke('generate_pdf_from_layout', {
-        request: layoutReq,
+        request: toIpcRequest(layoutReq),
         outputPath: outputPath,
         directPrint: false,
         printerName: null,
@@ -816,7 +842,7 @@ async function doSavePdf(fromPage, toPage) {
       var tempDir = await invoke('get_temp_dir');
       var tempPath = tempDir + '\\ticketchan_print_output.pdf';
       var result = await invoke('generate_pdf_from_layout', {
-        request: layoutReq,
+        request: toIpcRequest(layoutReq),
         outputPath: tempPath,
         directPrint: false,
         printerName: null,

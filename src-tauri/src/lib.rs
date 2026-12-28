@@ -75,7 +75,7 @@ fn show_error_dialog(message: &str) {
 }
 use pdf_engine::{PrinterInfo, FileData, RenderedPage, ComGuard, LayoutRenderRequest, PdfTextResult};
 #[cfg(feature = "ocr")]
-use pdf_engine::{OcrResult, RenderedOcrPage};
+use pdf_engine::OcrResult;
 
 // =====================================================
 // Tauri Commands
@@ -92,8 +92,10 @@ async fn open_invoice_files(paths: Vec<String>) -> Result<Vec<FileData>, String>
 /// Parse OFD file: returns SVG vector rendering + structured invoice data from XML.
 /// Skips OCR — invoice fields are extracted directly from OFD metadata.
 #[command]
-fn parse_ofd(ofd_path: String) -> Result<invoice_engine::OfdResult, String> {
-    invoice_engine::parse_ofd_file(&ofd_path)
+async fn parse_ofd(ofd_path: String) -> Result<invoice_engine::OfdResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        invoice_engine::parse_ofd_file(&ofd_path)
+    }).await.map_err(|e| format!("OFD 解析任务失败: {}", e))?
 }
 
 /// Parse standalone XML 数电票 file: extracts structured invoice data.
@@ -109,35 +111,39 @@ async fn parse_xml_invoice(xml_path: String) -> Result<invoice_engine::XmlInvoic
 /// Fallback: extract OFD pages as bitmap images (legacy path).
 /// Used when parse_ofd fails (e.g., vector-only OFD with no parseable XML).
 #[command]
-fn open_ofd_images(ofd_path: String) -> Result<Vec<FileData>, String> {
-    let path = std::path::Path::new(&ofd_path);
-    let name = path.file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    let stem = path.file_stem()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| name.clone());
-    let size = path.metadata().ok().map(|m| m.len()).unwrap_or(0);
+async fn open_ofd_images(ofd_path: String) -> Result<Vec<FileData>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = std::path::Path::new(&ofd_path);
+        let name = path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let stem = path.file_stem()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| name.clone());
+        let size = path.metadata().ok().map(|m| m.len()).unwrap_or(0);
 
-    let images = invoice_engine::extract_ofd_images_raw(&ofd_path)?;
-    let mut results = Vec::new();
-    for (idx, img) in images.iter().enumerate() {
-        let base_name = stem.as_str();
-        results.push(FileData {
-            name: if images.len() > 1 {
-                format!("{}_第{}页.ofd", base_name, idx + 1)
-            } else {
-                name.clone()
-            },
-            ext: img.ext.clone(),
-            size,
-            data_url: img.data_url.clone(),
-            path: None,
-            orig_w: Some(img.width),
-            orig_h: Some(img.height),
-        });
-    }
-    Ok(results)
+        let images = invoice_engine::extract_ofd_images_raw(&ofd_path)?;
+        let mut results = Vec::new();
+        for (idx, img) in images.iter().enumerate() {
+            let base_name = stem.as_str();
+            results.push(FileData {
+                name: if images.len() > 1 {
+                    format!("{}_第{}页.ofd", base_name, idx + 1)
+                } else {
+                    name.clone()
+                },
+                ext: img.ext.clone(),
+                size,
+                data_url: img.data_url.clone(),
+                path: None,
+                orig_w: Some(img.width),
+                orig_h: Some(img.height),
+                thumb_url: String::new(),
+                hash: String::new(),
+            });
+        }
+        Ok::<_, String>(results)
+    }).await.map_err(|e| format!("OFD 图片提取任务失败: {}", e))?
 }
 
 /// List available printers
@@ -175,20 +181,10 @@ async fn render_pdf_pages_pdfium(pdf_path: String, dpi: Option<u32>, use_jpeg: O
 }
 
 #[command]
-fn check_winrt_pdf() -> bool {
-    pdf_engine::check_winrt_pdf_available()
-}
-
-/// Render PDF pages AND run OCR in one pass — avoids IPC round-trip.
-/// Returns preview images + OCR results together.
-#[cfg(feature = "ocr")]
-#[command]
-fn render_and_ocr_pdf(pdf_path: String, dpi: Option<u32>, ocr_precision: Option<String>) -> Result<Vec<RenderedOcrPage>, String> {
-    use std::sync::atomic::Ordering;
-    if pdf_engine::SHUTTING_DOWN.load(Ordering::SeqCst) {
-        return Err("应用正在关闭".to_string());
-    }
-    pdf_engine::render_and_ocr_pdf(&pdf_path, dpi.unwrap_or(pdf_engine::RENDER_DPI), ocr_precision.as_deref())
+async fn check_winrt_pdf() -> bool {
+    tauri::async_runtime::spawn_blocking(pdf_engine::check_winrt_pdf_available)
+        .await
+        .unwrap_or(false)
 }
 
 /// Open a file with the default application (for auto-opening saved PDFs)
@@ -729,7 +725,6 @@ struct TrimImageResult {
 async fn trim_images_batch(data_urls: Vec<String>, pad: Option<u32>) -> Result<Vec<Option<TrimImageResult>>, String> {
     use base64::Engine;
     use rayon::prelude::*;
-    use std::io::Cursor;
 
     tauri::async_runtime::spawn_blocking(move || {
         let pad = pad.unwrap_or(pdf_engine::TRIM_PAD_DEFAULT).min(pdf_engine::TRIM_PAD_MAX);
@@ -738,11 +733,12 @@ async fn trim_images_batch(data_urls: Vec<String>, pad: Option<u32>) -> Result<V
             .map(|data_url| {
                 let img = pdf_engine::decode_base64_image(data_url).ok()?;
                 let (trimmed, trim_box) = pdf_engine::trim_white_edges(&img, pdf_engine::WHITE_THRESHOLD, pad);
-                let mut buf = Cursor::new(Vec::new());
-                trimmed.write_to(&mut buf, image::ImageFormat::Png).ok()?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
+                // 仅用于界面预览（打印走裁剪框对原图/矢量重裁），JPEG 体积与编码耗时远低于 PNG；
+                // 统一走 JPEG 编码辅助（RGBA 白底合成，避免透明 PNG 预览变黑）
+                let jpeg = pdf_engine::encode_jpeg_with_quality(&trimmed, 92).ok()?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
                 Some(TrimImageResult {
-                    data_url: format!("data:image/png;base64,{}", b64),
+                    data_url: format!("data:image/jpeg;base64,{}", b64),
                     trim_box,
                 })
             })
@@ -1665,7 +1661,6 @@ pub fn run() {
         render_pdf_pages,
         render_pdf_pages_pdfium,
         check_winrt_pdf,
-        render_and_ocr_pdf,
         open_url,
         open_file,
         copy_file,
