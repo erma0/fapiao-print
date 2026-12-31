@@ -64,10 +64,10 @@ Rust generate_pdf_from_layout() — lopdf 直通管道 → 失败回退 300 DPI 
 
 **lopdf 直通** `generate_pdf_passthrough()`：
 
-- PDF 页面 → `extract_page_as_form_xobject()` 提取为 Form XObject（矢量保真），标注（印章/签章）从 `/Annots` 经 `/AP /N` 烘焙进内容流（跳过隐藏标注；后缀 `Q` 必须先于标注绘制命令）。注标要兼容真实签章 PDF 的合法写法：`/Annots` 可为直接数组、间接引用或单字典（元素可为内联字典）；`/AP /N` 可为流或外观状态字典（按 `/AS` 取，无 `/AS` 时优先内容非空的流，避开 Off 空流）；`/Rect`、`/BBox`、`/Matrix` 数组及其元素可为间接引用；注标缺属性时沿 `/Parent`（AcroForm 字段/控件拆分）找；外观 `/Matrix` 按 PDF 12.5.5 先把 BBox 变换后再映射到 `Rect`（直接用未变换 BBox 算缩放会翻转/偏移）
+- PDF 页面 → `extract_page_as_form_xobject()` 提取为 Form XObject（矢量保真），标注（印章/签章）从 `/Annots` 经 `/AP /N` 烘焙进内容流（跳过隐藏标注；后缀 `Q` 必须先于标注绘制命令）。注标要兼容真实签章 PDF 的合法写法：`/Annots` 可为直接数组、间接引用或单字典（元素可为内联字典）；`/AP /N` 可为流或外观状态字典（按 `/AS` 取，无 `/AS` 时优先内容非空的流，避开 Off 空流）；`/Rect`、`/BBox`、`/Matrix` 数组及其元素可为间接引用；注标缺属性时沿 `/Parent`（AcroForm 字段/控件拆分）找；外观 `/Matrix` 按 PDF 12.5.5 先把 BBox 变换后再映射到 `Rect`（直接用未变换 BBox 算缩放会翻转/偏移）。**注标绘制命令的 cm 顺序**：必须写成 `q <prefix cm…> <注标 cm> /__AnnotN Do Q`——PDF 的 `cm` 后写先作用于点（先写的最外层），注标映射必须写在 prefix 之后（最内层），总变换 `prefix ∘ annot`（AP 坐标→页面 Rect→页面 prefix）才和页面内容对齐；写成注标在前会在带 `/Rotate`、CropBox 偏移或裁剪平移的页面上把印章甩出页面（issue #72 根因）
 - 图片/OFD → `image_to_lopdf_xobject()` 编码为 JPEG DCTDecode Image XObject；旋转烘焙进像素（`RENDER_DPI=300` 换算 pt）
 - 图片 XObject 的 `/ColorSpace` 由 `build_lopdf_jpeg_xobject()` 按 JPEG SOF 段的真实分量数决定（灰度=`DeviceGray`），**禁止调用方硬编码**——错声明会让 PDFium 按 3 字节/像素解读，画面横向三连 + 彩色重影（issue #66）
-- 源 PDF `/Rotate` 属性烘焙进内容流前缀（PDF spec：显示时顺时针旋转），90=`[0 -1 1 0 0 w]`、180=`[-1 0 0 -1 w h]`、270=`[0 1 -1 0 h 0]`
+- 源 PDF `/Rotate` 属性烘焙进内容流前缀（PDF spec：显示时顺时针旋转），90=`[0 -1 1 0 0 w]`、180=`[-1 0 0 -1 w h]`、270=`[0 1 -1 0 h 0]`；prefix 书写顺序 = 白边裁剪平移 → `/Rotate` → CropBox 平移（先写的最外层，总变换 `Trim∘Rotate∘Crop`，裁剪框量自旋转后的位图，必须在显示坐标系里平移）
 - 页面组装：`build_nup_content_stream()` 按 slot 计算 cm 矩阵 + `q re W n` 槽位裁剪 + Do；页脚/编号/水印为 PNG Image XObject 叠加
 - 缓存：`form_xobj_cache` / `image_xobj_cache` 按 (源 PDF 页 + 裁剪) / (file_idx + 归一化旋转) 跨页与多份副本复用同一 XObject；水印整份 PDF 只渲染/压缩一次；最终 `save_to(BufWriter<File>)` 流式写盘
 - `decode_images()` 跳过 `pdf_path.is_some()` 的 PDF 页；`buildLayoutRequest()` 里 pdf-page 的 `dataUrl` 为空，`_specKeys` 只留前端使用、`toIpcRequest()` 只下发 `files/pages/settings`

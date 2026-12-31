@@ -4853,7 +4853,11 @@ fn parse_number_array(doc: &lopdf::Document, obj: &lopdf::Object) -> Vec<f32> {
         other => other,
     };
     match resolved {
-        lopdf::Object::Array(arr) => arr.iter().filter_map(number_of).collect(),
+        // 任一元素不是数字就整组作废，避免 filter_map 把后续元素顶到错误位置被判成长度 4
+        lopdf::Object::Array(arr) => arr.iter()
+            .map(number_of)
+            .collect::<Option<Vec<f32>>>()
+            .unwrap_or_default(),
         _ => Vec::new(),
     }
 }
@@ -4882,32 +4886,28 @@ fn resolve_annot_normal_appearance(
     match n_view {
         Some(lopdf::Object::Stream(_)) => Some(n_obj),
         Some(lopdf::Object::Dictionary(states)) => {
-            // 取一个有效外观流，返回其原始形态（引用或直接流）
-            let pick = |obj: &lopdf::Object| -> Option<lopdf::Object> {
+            // 取有效外观流，同时报告内容是否为空（"Off" 之类空状态流会让印章画成空白）
+            let inspect = |obj: &lopdf::Object| -> Option<(lopdf::Object, bool)> {
                 let resolved = match obj {
                     lopdf::Object::Reference(id) => source.get_object(*id).ok()?,
                     other => other,
                 };
-                if matches!(resolved, lopdf::Object::Stream(_)) { Some(obj.clone()) } else { None }
-            };
-            let non_empty = |obj: &lopdf::Object| -> bool {
-                let resolved = match obj {
-                    lopdf::Object::Reference(id) => source.get_object(*id).ok(),
-                    other => Some(other),
-                };
-                matches!(resolved, Some(lopdf::Object::Stream(s)) if !s.content.is_empty())
+                match resolved {
+                    lopdf::Object::Stream(s) => Some((obj.clone(), !s.content.is_empty())),
+                    _ => None,
+                }
             };
             if let Some(lopdf::Object::Name(state)) = annot_lookup(source, annot, b"AS") {
                 if let Ok(obj) = states.get(state.as_slice()) {
-                    if let Some(found) = pick(obj) {
+                    if let Some((found, _)) = inspect(obj) {
                         return Some(found);
                     }
                 }
             }
             let mut fallback: Option<lopdf::Object> = None;
             for (_key, value) in states.iter() {
-                if let Some(found) = pick(value) {
-                    if non_empty(value) {
+                if let Some((found, non_empty)) = inspect(value) {
+                    if non_empty {
                         return Some(found);
                     }
                     if fallback.is_none() {
@@ -4968,11 +4968,22 @@ fn extract_page_as_form_xobject(
         None => (effective_w, effective_h),
     };
 
-    // 4. Build content stream with rotation + cropbox transforms prepended.
-    // We use "q ... cm ...content... Q" to apply transforms.
-    // Order: first translate for CropBox, then apply rotation.
+    // 4. Build content stream with transforms prepended: "q ... cm ...content... Q".
+    // PDF 的 cm 语义（与 expand_pdf_text_content 的 concat_pdf_matrix 一致，ctm' = ctm ∘ m）：
+    // 后写出的 cm 先作用于坐标——书写顺序即「外层 → 内层」，先写的最后作用于点。
+    // 页面内容需要的总变换 = Trim ∘ Rotate ∘ Crop：先换到 CropBox 原点，再按 /Rotate
+    // 顺时针旋转，最后在显示坐标系里做白边裁剪平移；所以书写顺序是
+    // 裁剪平移 → 旋转 → CropBox 平移。
     let mut prefix = Vec::new();
     prefix.extend_from_slice(b"q\n");
+
+    // 白边裁剪平移：把裁剪区左下角移到原点。裁剪框量自旋转后的渲染位图，
+    // 必须作用在旋转/CropBox 之后的显示坐标系里 → 写最前面（最外层）。
+    if let Some((cx, cy, _, _)) = crop {
+        prefix.extend_from_slice(
+            format!("1 0 0 1 {:.4} {:.4} cm\n", -cx, -cy).as_bytes()
+        );
+    }
 
     // Apply rotation transform (before CropBox shift, so rotation is in page coords)
     // /Rotate 语义（PDF spec）：页面显示时顺时针旋转 N°。烘焙矩阵将原始内容
@@ -5006,16 +5017,7 @@ fn extract_page_as_form_xobject(
         );
     }
 
-    // 白边裁剪平移：把裁剪区左下角移到原点。
-    // 必须写在最后——cm 是左乘（CTM' = M × CTM），先写的先作用于点，
-    // 裁剪框取自旋转后的渲染位图，所以它要作用在旋转/CropBox 之后的显示坐标系里。
-    if let Some((cx, cy, _, _)) = crop {
-        prefix.extend_from_slice(
-            format!("1 0 0 1 {:.4} {:.4} cm\n", -cx, -cy).as_bytes()
-        );
-    }
-
-    // annotation 绘制需要复用同一套变换（/Rotate + CropBox + 裁剪平移）：
+    // annotation 绘制需要复用同一套变换（裁剪平移 → /Rotate → CropBox 平移）：
     // prefix 的前两个字节是 "q\n"，其余即为纯变换指令
     let prefix_transforms: Vec<u8> = prefix[2..].to_vec();
 
@@ -5215,15 +5217,17 @@ fn extract_page_as_form_xobject(
                 let annot_name = format!("__Annot{}", annot_idx);
                 annot_xobjects.push((annot_name.clone().into_bytes(), ap_xobj_id));
 
-                // Drawing command: q <annot matrix> <prefix transforms> /AnnotN Do Q
-                // cm 是左乘累积（后写者在左 → 后作用于点）：先写 annot 的映射
-                // （AP 坐标 → 页面坐标），再写 prefix 变换，最终 CTM = prefix × annot
-                // —— AP 坐标先落到页面坐标，再经 /Rotate、CropBox 平移与白边裁剪
-                // 平移，和页面内容保持对齐。
-                let mut cmds = format!("q {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} cm ",
-                    cm_a, cm_b, cm_c, cm_d, cm_e, cm_f).into_bytes();
+                // Drawing command: q <prefix transforms> <annot matrix> /AnnotN Do Q
+                // cm 后写先作用于点（先写的最外层、后写的最内层）：先写页面 prefix，
+                // 最后写 annot 映射（AP 坐标 → 页面空间 Rect），总变换 = prefix ∘ annot
+                // —— AP 坐标先落到页面坐标，再随页面的 CropBox、/Rotate 与裁剪平移走，
+                // 和页面内容（同一 prefix）保持对齐。写成 annot 在前时，总变换变成
+                // annot ∘ prefix：带 /Rotate、CropBox 偏移或裁剪平移的页面上，注标坐标
+                // 先被页面变换处理一遍再拿去映射 Rect，印章飞出页面（issue #72 根因）。
+                let mut cmds = Vec::from(&b"q "[..]);
                 cmds.extend_from_slice(&prefix_transforms);
-                cmds.extend_from_slice(format!("/{} Do Q\n", annot_name).as_bytes());
+                cmds.extend_from_slice(format!("{:.6} {:.6} {:.6} {:.6} {:.6} {:.6} cm /{} Do Q\n",
+                    cm_a, cm_b, cm_c, cm_d, cm_e, cm_f, annot_name).as_bytes());
                 annot_draw_cmds.extend_from_slice(&cmds);
 
                 log::info!("extract_page_as_form_xobject: annotation[{}] rect=[{:.1},{:.1},{:.1},{:.1}] bbox=[{:.1},{:.1},{:.1},{:.1}]",
@@ -7524,5 +7528,142 @@ mod annotation_tests {
         let ap_id = xobjs.get(b"__Annot0").unwrap().as_reference().unwrap();
         let ap_content = out.get_object(ap_id).unwrap().as_stream().unwrap().get_plain_content().unwrap();
         assert!(!ap_content.is_empty(), "选中了空的 Off 外观流");
+    }
+
+    /// 模拟注标绘制段的 cm 累积（PDF 语义：ctm' = ctm ∘ m，后写的 cm 先作用于点），
+    /// 返回每个 `Do` 执行时的最终 CTM（[a b c d e f]）。
+    fn do_ctms(content_text: &str) -> Vec<[f64; 6]> {
+        // 注标绘制命令追加在页面内容后缀 "\nQ\n" 之后
+        let tail = match content_text.rfind("\nQ\n") {
+            Some(p) => &content_text[p + 3..],
+            None => content_text,
+        };
+        let mut stack: Vec<[f64; 6]> = Vec::new();
+        let mut ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut nums: Vec<f64> = Vec::new();
+        let mut out = Vec::new();
+        for tok in tail.split_whitespace() {
+            match tok {
+                "q" => { stack.push(ctm); nums.clear(); }
+                "Q" => { ctm = stack.pop().unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]); nums.clear(); }
+                "cm" => {
+                    assert!(nums.len() >= 6, "cm 参数不足: {}", tail);
+                    let n = nums.len();
+                    let m = [nums[n - 6], nums[n - 5], nums[n - 4], nums[n - 3], nums[n - 2], nums[n - 1]];
+                    ctm = concat_pdf_matrix(&ctm, &m);
+                    nums.clear();
+                }
+                "Do" => { out.push(ctm); nums.clear(); }
+                other => {
+                    if let Ok(v) = other.parse::<f64>() { nums.push(v); } else { nums.clear(); }
+                }
+            }
+        }
+        out
+    }
+
+    fn ctm_bounds(ctm: &[f64; 6], pts: &[(f64, f64)]) -> (f64, f64, f64, f64) {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &(x, y) in pts {
+            let (tx, ty) = apply_ctm(ctm, x, y);
+            min_x = min_x.min(tx);
+            max_x = max_x.max(tx);
+            min_y = min_y.min(ty);
+            max_y = max_y.max(ty);
+        }
+        (min_x, max_x, min_y, max_y)
+    }
+
+    fn assert_bounds(got: (f64, f64, f64, f64), want: (f64, f64, f64, f64), ctx: &str) {
+        let ok = (got.0 - want.0).abs() < 0.05 && (got.1 - want.1).abs() < 0.05
+            && (got.2 - want.2).abs() < 0.05 && (got.3 - want.3).abs() < 0.05;
+        assert!(ok, "{}: got ({:.2},{:.2},{:.2},{:.2}) want ({:.2},{:.2},{:.2},{:.2})",
+            ctx, got.0, got.1, got.2, got.3, want.0, want.1, want.2, want.3);
+    }
+
+    /// 构造 595×842 + /Rotate 90 的页面，挂一个 Rect [400,600,500,700] 的 Stamp 注标
+    /// （AP BBox 100×100）。返回 (src, out, xobj_id, 宽, 高)。
+    fn rotated_stamp_page(trim: Option<(TrimBox, u32, u32)>)
+        -> (lopdf::Document, lopdf::Document, lopdf::ObjectId, f32, f32)
+    {
+        use lopdf::{dictionary, Object, Stream};
+        let mut src = lopdf::Document::with_version("1.4");
+        let ap = src.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            },
+            b"0 0 1 rg 0 0 100 100 re f".to_vec(),
+        ));
+        let annot = src.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Stamp",
+            "Rect" => vec![400.into(), 600.into(), 500.into(), 700.into()],
+            "F" => 4,
+            "AP" => dictionary! { "N" => Object::Reference(ap) },
+        });
+        let content = src.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let pages = src.new_object_id();
+        let page = src.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages),
+            "Contents" => Object::Reference(content),
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Rotate" => 90,
+            "Annots" => vec![Object::Reference(annot)],
+        });
+        src.objects.insert(pages, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page)],
+            "Count" => 1,
+        }));
+        let catalog = src.add_object(dictionary! { "Type" => "Catalog", "Pages" => Object::Reference(pages) });
+        src.trailer.set("Root", catalog);
+
+        let mut out = lopdf::Document::with_version("1.4");
+        let mut id_map = std::collections::HashMap::new();
+        let (xobj_id, w, h) = extract_page_as_form_xobject(&src, page, &mut out, &mut id_map, trim).unwrap();
+        (src, out, xobj_id, w, h)
+    }
+
+    /// issue #72 根因：页面带 /Rotate 时注标必须先映射到页面 Rect 再随页面旋转
+    /// （总变换 = Rotate ∘ Annot）；旧写法把注标矩阵写在 prefix 之前，旋转后的坐标
+    /// 又被映射一次，印章飞出页面 → 预览有章、保存无章
+    #[test]
+    fn test_bake_annotation_follows_page_rotation() {
+        let (_src, out, xobj_id, w, h) = rotated_stamp_page(None);
+        assert!((w - 842.0).abs() < 0.01 && (h - 595.0).abs() < 0.01, "旋转后尺寸不对: {}x{}", w, h);
+        let stream = out.get_object(xobj_id).unwrap().as_stream().unwrap();
+        let text = String::from_utf8_lossy(&stream.get_plain_content().unwrap()).to_string();
+        let ctms = do_ctms(&text);
+        assert_eq!(ctms.len(), 1, "注标绘制命令数不对: {}", text);
+        // 90° 映射 (x,y) → (y, 595 - x)：Rect [400,600,500,700] → 显示框 x:[600,700] y:[95,195]
+        let b = ctm_bounds(&ctms[0], &[(0.0, 0.0), (100.0, 0.0), (0.0, 100.0), (100.0, 100.0)]);
+        assert_bounds(b, (600.0, 700.0, 95.0, 195.0), "Rotate90 注标显示框");
+    }
+
+    /// /Rotate 90 + 白边裁剪：裁剪平移在显示坐标系（最外层），页面内容与注标共用
+    /// 同一 prefix，注标总变换 = Trim ∘ Rotate ∘ Annot
+    #[test]
+    fn test_bake_annotation_with_rotation_and_trim() {
+        // 显示位图 8420x5950 px（10px/pt）；裁剪框 显示坐标 x=550 y=50 w=250 h=200pt
+        // → 像素（原点左上）：x=5500, y=(595-50-200)*10=3450, w=2500, h=2000
+        let (_src, out, xobj_id, w, h) =
+            rotated_stamp_page(Some(([5500, 3450, 2500, 2000], 8420, 5950)));
+        assert!((w - 250.0).abs() < 0.01 && (h - 200.0).abs() < 0.01, "裁剪后尺寸不对: {}x{}", w, h);
+        let stream = out.get_object(xobj_id).unwrap().as_stream().unwrap();
+        let text = String::from_utf8_lossy(&stream.get_plain_content().unwrap()).to_string();
+        // 页面内容最外层必须是裁剪平移（写在 /Rotate 之前）
+        assert!(text.starts_with("q\n1 0 0 1 -550.0000 -50.0000 cm\n"),
+            "裁剪平移未作为最外层变换: {}", &text[..text.len().min(120)]);
+        let ctms = do_ctms(&text);
+        assert_eq!(ctms.len(), 1, "注标绘制命令数不对: {}", text);
+        // 旋转后 [600,700]x[95,195] 再减裁剪原点 (550,50) → [50,150]x[45,145]
+        let b = ctm_bounds(&ctms[0], &[(0.0, 0.0), (100.0, 0.0), (0.0, 100.0), (100.0, 100.0)]);
+        assert_bounds(b, (50.0, 150.0, 45.0, 145.0), "Rotate90+裁剪 注标显示框");
     }
 }
